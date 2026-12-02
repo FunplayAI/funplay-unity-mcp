@@ -125,8 +125,9 @@ saves, Undo registration, business invariants and exception-safe owned-resource 
 
 ### Journal compatibility and storage recovery
 
-See [#63 (journal format compatibility)](https://github.com/FunplayAI/funplay-unity-mcp/issues/63)
-and [#64 (Windows replacement errors)](https://github.com/FunplayAI/funplay-unity-mcp/issues/64).
+See [#63 (journal format compatibility)](https://github.com/FunplayAI/funplay-unity-mcp/issues/63),
+[#64 (Windows replacement errors)](https://github.com/FunplayAI/funplay-unity-mcp/issues/64)
+and [#65 (reconciling compatible rewrites)](https://github.com/FunplayAI/funplay-unity-mcp/issues/65).
 
 Journal writing, reading, DTO copying, request signatures and serialization-error envelopes
 use independent Json.NET serializers, never the project's `JsonConvert.DefaultSettings`.
@@ -145,6 +146,9 @@ interrupted legacy task is classified without replay, as for a plain journal.
 `EXECUTION_JOURNAL_UNAVAILABLE` includes a `journal_diagnostic`: stage, exception type and,
 for I/O failures, HRESULT plus a native error code only when encoded as a Win32 HRESULT.
 Atomic writes additionally identify `file_role`, `io_operation` and `io_attempts`.
+When present, `integrity_reason` distinguishes plugin-verified cases such as `FILE_CHANGED`,
+`FILE_MISSING`, `FILE_SIZE_LIMIT` and a receipt/key conflict; a general integrity error does
+not establish that a journal exceeded its size limit.
 No raw exception message, private path, source code or unsanitized stack is returned.
 `get_task(include_diagnostics=true)` can include retained bounded method identities. A phase
 named `serializing` can also contain a journal write; it does not by itself prove failure to
@@ -172,7 +176,8 @@ transition is not reported as ready. Inspect the retained receipt and `journal_d
 recover the separate preparation journal; resolve its storage problem before restarting
 or initiating a new preparation.
 
-After resolving the actual storage problem, a deliberately exposed Full operator can call:
+After resolving file access errors, or for a compatible journal rewrite, a deliberately
+exposed Full operator can call:
 
 ```json
 {"action":"recover_journal"}
@@ -182,12 +187,25 @@ This uses the existing mutating `execute_code` tool and verified project/context
 code, task_id and request_key. It refuses an active/pending execution, verifies retained
 history, writes it atomically and clears the admission fault only after persistence readback.
 It preserves in-memory failed-admission receipts/keys and recognizes an attempted atomic
-replacement that committed before throwing. It never runs a command or marks unknown
-business outcomes successful. Unexpectedly changed/deleted journals, unsafe formats and
-unresolved I/O remain blocked. A full Editor restart after fixing the storage issue is an
-alternative; restarting only HTTP does not reconstruct the Store. Status reads never recover
-it. If recovery fails, retain the evidence and report the blocker instead of repeatedly
-retrying, deleting history, forgetting keys or silently enabling Full.
+replacement that committed before throwing. For a changed but valid file it validates a
+bounded snapshot, unions both sets of keys and retains the newer compatible receipt for a
+shared ID. Equal revisions with different contents, conflicting key bindings and loss of
+execution or result evidence are refused. Disk-only unfinished receipts are classified
+without replay; an ambiguous command outcome remains ambiguous. A successful merge reports
+`adopted_external_journal=true`, `evicted_receipts` and `commands_replayed=0`.
+
+After a merge, the oldest terminal receipt metadata may be evicted to stay within 128 records.
+Recovery does not delete result files or retire keys. A union exceeding 4096 protected keys
+or the tracked result/journal size limits stays blocked. The key cap deliberately fails closed
+rather than allowing an expired key to execute again. Missing or invalid journals, another
+detected rewrite during the guarded write, or unresolved I/O also remain blocked. A failed
+recovery does not promote the candidate in memory. This is not a cross-process transaction
+or a promise to undo a write that reached disk before an error.
+
+Status reads never recover the journal, and restarting only HTTP does not reconstruct the
+store. If recovery fails, retain both the files and the current in-memory receipts where
+possible, and escalate the diagnostic. Do not use reload/restart to bypass a merge conflict,
+loop recovery, clear history, forget keys or silently widen tool exposure.
 
 ## Readiness is layered
 

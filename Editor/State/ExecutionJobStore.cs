@@ -52,9 +52,10 @@ namespace Funplay.Editor.State
         private readonly Action<string, string> replaceFile;
         private ExecutionJournal journal;
         private bool journalLoaded;
-        private string persistedHash, attemptedHash, legacyText, legacyHash, failedLoadHash;
+        private string persistedHash, attemptedHash, legacyText, failedLoadHash;
         internal JObject JournalDiagnostic { get; private set; }
-        internal string LegacyBackup { get; private set; }
+        private string legacyBackup;
+        internal string LegacyBackup => legacyBackup;
         internal string Error { get; private set; }
 
         internal ExecutionJobStore(string root, Func<long> clock = null, Action<string, string> replace = null)
@@ -65,22 +66,17 @@ namespace Funplay.Editor.State
             try
             {
                 Directory.CreateDirectory(this.root);
-                journal = File.Exists(journalPath) ? ReadJournal() : new ExecutionJournal();
-                journalLoaded = true;
-                // A previous domain/process cannot continue arbitrary user code. Preserve the ID,
-                // key and last known phase, but never enqueue/replay anything during recovery.
-                bool changed = false;
-                foreach (var job in journal.jobs.Where(x => !x.Terminal))
+                var bytes = ExecutionAtomicFile.ReadIfPresent(journalPath);
+                if (bytes == null) journal = new ExecutionJournal();
+                else
                 {
-                    bool returned = job.execution_status == "returned";
-                    bool mayHaveRun = returned || job.phase == "executing" || job.phase == "serializing" || job.phase == "persisting";
-                    job.status = mayHaveRun ? "outcome_unknown" : "interrupted";
-                    job.execution_status = returned ? "returned" : mayHaveRun ? "outcome_unknown" : "not_executed";
-                    job.executed = returned ? job.executed : mayHaveRun ? (bool?)null : false;
-                    job.error_code = "EXECUTION_INTERRUPTED"; job.phase = "recovered_without_replay";
-                    job.finished_ms = now(); job.revision++; changed = true;
+                    failedLoadHash = HashBytes(bytes);
+                    journal = ParseJournal(bytes, out legacyText);
+                    persistedHash = failedLoadHash;
+                    failedLoadHash = null;
                 }
-                if (changed) Save();
+                journalLoaded = true;
+                if (MarkAbandonedJobs(journal)) Save();
             }
             catch (Exception ex) { if (!journalLoaded) journal = new ExecutionJournal(); RecordFailure("load_journal", ex); }
         }
@@ -95,10 +91,28 @@ namespace Funplay.Editor.State
         private string PayloadPath(string id)
         { if (!Id(id)) throw new ArgumentException("INVALID_EXECUTION_ID"); return Path.Combine(root, id + ".result.json"); }
 
-        private ExecutionJournal ReadJournal()
+        private bool MarkAbandonedJobs(ExecutionJournal value)
         {
-            var bytes = ExecutionAtomicFile.Read(journalPath);
-            if (!journalLoaded && failedLoadHash == null) failedLoadHash = HashBytes(bytes);
+            // These receipts have no live runner in this store. Never put any of them back
+            // in the pending queue, and don't erase evidence that user code may have run.
+            bool changed = false;
+            foreach (var job in value.jobs.Where(x => !x.Terminal))
+            {
+                bool returned = job.execution_status == "returned";
+                bool mayHaveRun = returned || job.executed != false || job.phase == "executing" ||
+                    job.phase == "serializing" || job.phase == "persisting";
+                job.revision = checked(job.revision + 1);
+                job.status = mayHaveRun ? "outcome_unknown" : "interrupted";
+                job.execution_status = returned ? "returned" : mayHaveRun ? "outcome_unknown" : "not_executed";
+                job.executed = returned || job.executed == true ? job.executed : mayHaveRun ? (bool?)null : false;
+                job.error_code = "EXECUTION_INTERRUPTED"; job.phase = "recovered_without_replay";
+                job.result_success = false; job.finished_ms = now(); changed = true;
+            }
+            return changed;
+        }
+
+        private static ExecutionJournal ParseJournal(byte[] bytes, out string legacy)
+        {
             var text = new UTF8Encoding(false, true).GetString(bytes);
             var token = ExecutionJson.Parse(text.TrimStart('\ufeff'));
             if (token["schema_version"]?.Type != JTokenType.Integer || token.Value<int>("schema_version") != 1)
@@ -115,18 +129,23 @@ namespace Funplay.Editor.State
                     x.result_bytes < 0 || x.result_bytes > ToolResultSerializer.MaxBytes ||
                     x.result_sha256 != null && !Digest(x.result_sha256) || !Source(x.source_tool)) ||
                 value.keys.Any(x => x == null || !Id(x.job_id) || !Digest(x.key_hash) || !Digest(x.request_hash) || !Source(x.source_tool)) ||
-                value.jobs.Select(x => x.job_id).Distinct().Count() != value.jobs.Count ||
+                value.jobs.Select(x => x.job_id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != value.jobs.Count ||
                 value.keys.Select(x => x.key_hash).Distinct().Count() != value.keys.Count)
                 throw new InvalidDataException("Invalid execution journal; nothing was replayed");
-            foreach (var key in value.keys)
-            {
-                var job = value.jobs.FirstOrDefault(x => x.job_id == key.job_id);
-                if (job != null && (job.key_hash != key.key_hash || job.request_hash != key.request_hash || job.source_tool != key.source_tool || job.context.instance_id != key.instance_id))
-                    throw new InvalidDataException("Inconsistent execution key; nothing was replayed.");
-            }
-            persistedHash = HashBytes(bytes);
-            if (wrapped) { legacyText = text; legacyHash = persistedHash; }
+            ValidateKeyLinks(value.jobs.ToDictionary(x => x.job_id, StringComparer.OrdinalIgnoreCase), value.keys);
+            legacy = wrapped ? text : null;
             return value;
+        }
+
+        private static void ValidateKeyLinks(Dictionary<string, ExecutionJobRecord> jobs, IEnumerable<ExecutionKeyRecord> keys)
+        {
+            foreach (var key in keys)
+            {
+                if (jobs.TryGetValue(key.job_id, out var job) &&
+                    (job.job_id != key.job_id || job.key_hash != key.key_hash || job.request_hash != key.request_hash ||
+                     job.source_tool != key.source_tool || job.context.instance_id != key.instance_id))
+                    throw ExecutionAtomicFile.InvalidData("KEY_BINDING_CONFLICT", "Inconsistent execution key; nothing was replayed.");
+            }
         }
 
         private static bool NormalizeList(JObject root, string name, string element)
@@ -319,7 +338,9 @@ namespace Funplay.Editor.State
                 var entries = journal.keys.Where(x => x.job_id == id).ToArray();
                 if (entries.Length == 0) return Response.Error("EXECUTION_KEY_NOT_FOUND");
                 foreach (var entry in entries) journal.keys.Remove(entry);
-                Save(); return Response.Success("Idempotency protection explicitly removed. Reusing that key can execute again.", new { idempotency_protection_removed = true, task_id = "execution:" + id });
+                try { Save(); }
+                catch { journal.keys.AddRange(entries); throw; }
+                return Response.Success("Idempotency protection explicitly removed. Reusing that key can execute again.", new { idempotency_protection_removed = true, task_id = "execution:" + id });
             }
         }
 
@@ -469,22 +490,29 @@ namespace Funplay.Editor.State
         {
             try
             {
-                ExecutionAtomicFile.Check(journalPath, persistedHash);
-                if (legacyText != null)
-                {
-                    // The validated source is retained byte-for-byte before its first canonical
-                    // save. No result file or idempotency record is deleted during migration.
-                    string backupName = "journal.legacy-list-wrappers." + legacyHash + ".json";
-                    string backup = Path.Combine(root, backupName);
-                    if (File.Exists(backup)) ExecutionAtomicFile.Check(backup, legacyHash);
-                    else ExecutionAtomicFile.Write(backup, legacyText, "legacy_journal_backup", null);
-                    LegacyBackup = backupName;
-                }
-                var text = ExecutionJson.Serialize(journal); attemptedHash = Hash(text);
-                ExecutionAtomicFile.Write(journalPath, text, "journal", persistedHash, replaceFile);
-                persistedHash = attemptedHash; attemptedHash = null; legacyText = null; legacyHash = null;
+                Persist(journal, persistedHash, legacyText, ref attemptedHash, ref legacyBackup);
+                persistedHash = attemptedHash; attemptedHash = null; legacyText = null;
             }
             catch (Exception ex) { RecordFailure("save_journal", ex); throw; }
+        }
+
+        private void Persist(ExecutionJournal value, string expectedHash, string legacy, ref string writtenHash, ref string backupName)
+        {
+            ExecutionAtomicFile.Check(journalPath, expectedHash);
+            var text = ExecutionJson.Serialize(value);
+            if (Encoding.UTF8.GetByteCount(text) > ExecutionAtomicFile.MaxJournalBytes)
+                throw ExecutionAtomicFile.InvalidData("FILE_SIZE_LIMIT", "Execution journal exceeds the storage limit.");
+            if (legacy != null)
+            {
+                // Preserve the exact validated source, even when recovery takes a new baseline.
+                var name = "journal.legacy-list-wrappers." + expectedHash + ".json";
+                string backup = Path.Combine(root, name);
+                if (File.Exists(backup)) ExecutionAtomicFile.Check(backup, expectedHash);
+                else ExecutionAtomicFile.Write(backup, legacy, "legacy_journal_backup", null);
+                backupName = name;
+            }
+            writtenHash = Hash(text);
+            ExecutionAtomicFile.Write(journalPath, text, "journal", expectedHash, replaceFile);
         }
 
         private void RecordFailure(string stage, Exception exception)
@@ -496,6 +524,8 @@ namespace Funplay.Editor.State
                 cause is DecoderFallbackException ? "JOURNAL_ENCODING_INVALID" :
                 cause is InvalidDataException ? "JOURNAL_FORMAT_OR_INTEGRITY_INVALID" :
                 cause is UnauthorizedAccessException ? "JOURNAL_ACCESS_DENIED" : "JOURNAL_STORAGE_FAILED";
+            var reason = ExecutionAtomicFile.IntegrityReason(cause);
+            if (reason != null) JournalDiagnostic["integrity_reason"] = reason;
         }
         private JObject Diagnostic(bool full)
         {
@@ -507,44 +537,116 @@ namespace Funplay.Editor.State
             Response.Error("EXECUTION_JOURNAL_UNAVAILABLE", new { detail = Error, executed,
                 task_id = id == null ? null : "execution:" + id, journal_available = false, retry_safe = false,
                 journal_diagnostic = Diagnostic(diagnostics), recovery = new { tool = "execute_code", action = "recover_journal", requires_profile = "full",
-                    hint = "After resolving the reported storage problem, explicitly recover_journal or restart the Editor. This preserves keys and never replays commands. Do not delete the journal or change project JSON defaults." } }));
+                    hint = "An authorized Full operator can recover compatible history with recover_journal after resolving storage errors. Retain the journal and keys; don't replay commands or change JSON defaults." } }));
+
+        private ExecutionJournal ReconcileJournal(ExecutionJournal disk, out int pruned)
+        {
+            var keys = disk.keys.ToDictionary(x => x.key_hash);
+            foreach (var local in journal.keys)
+            {
+                if (!keys.TryGetValue(local.key_hash, out var saved)) keys.Add(local.key_hash, local);
+                else if (saved.job_id != local.job_id || saved.request_hash != local.request_hash ||
+                    saved.source_tool != local.source_tool || saved.instance_id != local.instance_id)
+                    throw ExecutionAtomicFile.InvalidData("KEY_BINDING_CONFLICT", "Execution key histories disagree.");
+            }
+            if (keys.Count > MaxKeys)
+                throw ExecutionAtomicFile.InvalidData("PROTECTED_KEY_CAPACITY", "Merged history cannot fit without dropping protected keys.");
+
+            var jobs = disk.jobs.ToDictionary(x => x.job_id, StringComparer.OrdinalIgnoreCase);
+            foreach (var local in journal.jobs)
+            {
+                if (!jobs.TryGetValue(local.job_id, out var saved)) jobs.Add(local.job_id, local);
+                else jobs[local.job_id] = ReconcileJob(local, saved);
+            }
+            ValidateKeyLinks(jobs, keys.Values);
+            var merged = new ExecutionJournal { keys = keys.Values.ToList(), jobs = jobs.Values.ToList() };
+            MarkAbandonedJobs(merged); // Local jobs are all terminal; only disk records can change here.
+            pruned = Math.Max(0, merged.jobs.Count - MaxRecords);
+            if (pruned != 0)
+            {
+                // Recovery is not cleanup. Evict oldest receipt metadata only, never payload
+                // bytes or key tombstones, and only publish the new set after persistence.
+                merged.jobs = merged.jobs.OrderByDescending(x => x.created_ms)
+                    .ThenBy(x => x.job_id, StringComparer.Ordinal).Take(MaxRecords).ToList();
+            }
+            if (merged.jobs.Where(x => !x.result_deleted && x.result_sha256 != null).Sum(x => (long)x.result_bytes) > MaxStoredBytes)
+                throw ExecutionAtomicFile.InvalidData("TRACKED_RESULT_CAPACITY", "Merged receipt history exceeds the tracked result quota.");
+            return merged;
+        }
+
+        private static ExecutionJobRecord ReconcileJob(ExecutionJobRecord local, ExecutionJobRecord disk)
+        {
+            if (local.job_id != disk.job_id || local.request_hash != disk.request_hash || local.key_hash != disk.key_hash ||
+                local.source_tool != disk.source_tool || local.context.project_id != disk.context.project_id ||
+                local.context.instance_id != disk.context.instance_id || local.context.editor_epoch != disk.context.editor_epoch ||
+                local.context.project_path != disk.context.project_path || local.created_ms != disk.created_ms ||
+                local.expires_ms != disk.expires_ms || local.timeout_seconds != disk.timeout_seconds)
+                throw ExecutionAtomicFile.InvalidData("RECEIPT_IDENTITY_CONFLICT", "Matching execution IDs have different identities.");
+
+            if (local.revision == disk.revision)
+            {
+                if (!JToken.DeepEquals(ExecutionJson.Object(local), ExecutionJson.Object(disk)))
+                    throw ExecutionAtomicFile.InvalidData("RECEIPT_REVISION_CONFLICT", "Equal execution revisions contain different receipts.");
+                return local;
+            }
+            var newer = local.revision > disk.revision ? local : disk;
+            var older = newer == local ? disk : local;
+            if ((older.Terminal && !newer.Terminal) ||
+                (older.executed == true && newer.executed != true) ||
+                (older.executed == null && newer.executed == false) ||
+                (older.result_sha256 != null && (older.result_sha256 != newer.result_sha256 || older.result_bytes != newer.result_bytes)) ||
+                (older.result_deleted && !newer.result_deleted))
+                throw ExecutionAtomicFile.InvalidData("RECEIPT_EVIDENCE_CONFLICT", "Newer execution revision contradicts retained evidence.");
+            return newer;
+        }
 
         internal object RecoverJournal()
         {
             lock (gate)
             {
                 if (journal.jobs.Any(x => !x.Terminal)) return Response.Error("EXECUTION_STILL_RUNNING");
-                if (Error == null) return Response.Success("Execution journal is already available; no commands were replayed.", new { journal_available = true, commands_replayed = 0 });
+                if (Error == null) return Response.Success("Execution journal is already available; no commands were replayed.",
+                    new { journal_available = true, commands_replayed = 0, adopted_external_journal = false });
                 try
                 {
+                    var bytes = ExecutionAtomicFile.ReadIfPresent(journalPath);
+                    string actual = bytes == null ? null : HashBytes(bytes);
+                    string candidateLegacy = legacyText;
+                    ExecutionJournal candidate = journal;
+                    bool adopted = false;
+                    int pruned = 0;
                     if (!journalLoaded)
                     {
                         // A missing unreadable journal is not an empty history. Never create a
                         // replacement that silently drops unknown original retry protection.
-                        if (failedLoadHash != null) ExecutionAtomicFile.Check(journalPath, failedLoadHash);
-                        journal = ReadJournal(); journalLoaded = true;
-                        foreach (var job in journal.jobs.Where(x => !x.Terminal))
+                        if (bytes == null) throw ExecutionAtomicFile.InvalidData("FILE_MISSING", "The original execution journal is missing.");
+                        if (failedLoadHash != null && actual != failedLoadHash)
+                            throw ExecutionAtomicFile.InvalidData("FILE_CHANGED", "An invalid journal was replaced; original keys cannot be verified.");
+                        candidate = ParseJournal(bytes, out candidateLegacy);
+                        MarkAbandonedJobs(candidate);
+                    }
+                    else if (actual != persistedHash)
+                    {
+                        if (bytes == null) throw ExecutionAtomicFile.InvalidData("FILE_MISSING", "The execution journal is missing.");
+                        if (actual == attemptedHash) candidateLegacy = null; // Own canonical write reached disk despite an error.
+                        else
                         {
-                            bool returned = job.execution_status == "returned";
-                            bool unknown = returned || job.phase == "executing" || job.phase == "serializing" || job.phase == "persisting";
-                            job.status = unknown ? "outcome_unknown" : "interrupted";
-                            job.executed = returned ? job.executed : unknown ? (bool?)null : false;
-                            job.execution_status = returned ? "returned" : unknown ? "outcome_unknown" : "not_executed";
-                            job.error_code = "EXECUTION_INTERRUPTED"; job.phase = "recovered_without_replay"; job.finished_ms = now(); job.revision++;
+                            var disk = ParseJournal(bytes, out candidateLegacy);
+                            candidate = ReconcileJournal(disk, out pruned);
+                            adopted = true;
                         }
                     }
-                    else
-                    {
-                        string actual = File.Exists(journalPath) ? HashBytes(ExecutionAtomicFile.Read(journalPath)) : null;
-                        if (actual != persistedHash && (attemptedHash == null || actual != attemptedHash))
-                            throw new InvalidDataException("Journal changed externally; no recovery write was made.");
-                        persistedHash = actual; // Also recognizes a replacement that committed before an I/O error.
-                    }
-                    Save(); ExecutionAtomicFile.Check(journalPath, persistedHash);
+                    // Only the exact validated snapshot is the baseline. Keep live state and
+                    // admission fault intact on any parse, merge, write or readback failure.
+                    string writtenHash = null, backup = LegacyBackup;
+                    Persist(candidate, actual, candidateLegacy, ref writtenHash, ref backup);
+                    ExecutionAtomicFile.Check(journalPath, writtenHash);
+                    journal = candidate; persistedHash = writtenHash; journalLoaded = true;
+                    attemptedHash = null; legacyText = null; failedLoadHash = null; legacyBackup = backup;
                     Error = null; JournalDiagnostic = null;
                     return Response.Success("Execution journal verified and persisted. History/keys were retained; no commands were replayed.",
                         new { journal_available = true, records = journal.jobs.Count, protected_keys = journal.keys.Count,
-                            commands_replayed = 0, legacy_journal_backup = LegacyBackup });
+                            commands_replayed = 0, adopted_external_journal = adopted, evicted_receipts = pruned, legacy_journal_backup = LegacyBackup });
                 }
                 catch (Exception ex) { RecordFailure("recover_journal", ex); return Unavailable(null); }
             }

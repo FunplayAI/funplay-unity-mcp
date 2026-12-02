@@ -2,6 +2,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text;
 using Funplay.Editor.MCP.Server;
 using Funplay.Editor.State;
 using Funplay.Editor.Tools.Helpers;
@@ -17,9 +18,9 @@ namespace Funplay.Editor.Tests
             instance_id = "owned-io-session", project_path = "/owned/fixture", editor_epoch = "epoch" };
         [SetUp] public void SetUp() => root = Path.Combine(Path.GetTempPath(), "FunplayJournalRecovery_" + Guid.NewGuid().ToString("N"));
         [TearDown] public void TearDown() { if (Directory.Exists(root)) Directory.Delete(root, true); }
-        private ExecutionJobRecord Complete(ExecutionJobStore store)
+        private ExecutionJobRecord Complete(ExecutionJobStore store, string key = "write-once")
         {
-            Assert.IsNull(store.Admit(ExecutionJobStore.Hash("same"), "write-once", "execute_code", 300, context, out var record, out _));
+            Assert.IsNull(store.Admit(ExecutionJobStore.Hash("same"), key, "execute_code", 300, context, out var record, out _));
             var trace = new ScriptExecutionTrace { Id = record.job_id, Executed = true };
             store.Complete(record.job_id, ToolResultSerializer.Serialize(ExecutionResultEnvelope.Wrap(Response.Success("done", new { returnValue = 42 }), trace)), trace);
             return record;
@@ -28,6 +29,14 @@ namespace Funplay.Editor.Tests
         {
             internal NativeIoError(int code, int facility = unchecked((int)0x80070000))
                 : base("PRIVATE /Users/private/locked-journal") { HResult = facility | code; }
+        }
+        private string JournalPath => Path.Combine(root, "journal.json");
+        private static JObject Recover(ExecutionJobStore store) => ExecutionJson.Object(store.RecoverJournal());
+        private static string IntegrityReason(JObject reply) => (string)reply["data"]["journal_diagnostic"]["integrity_reason"];
+        private void LoseBaseline(ExecutionJobStore store, ExecutionJobRecord receipt)
+        {
+            Assert.Throws<InvalidDataException>(() => store.Update(receipt.job_id, x => x.persist_ms = 15));
+            Assert.AreEqual("FILE_CHANGED", (string)store.JournalDiagnostic["integrity_reason"]);
         }
         [TestCase(32)] [TestCase(33)] [TestCase(1175)]
         public void KnownReplacementErrorsRetryOnlyTheAtomicWriteAndKeepTheOriginalUntilCommit(int nativeCode)
@@ -93,6 +102,330 @@ namespace Funplay.Editor.Tests
             Assert.IsNull(store.Admit(ExecutionJobStore.Hash("new"), "new-key", "execute_code", 300, context, out var repeated, out bool existing));
             Assert.IsTrue(existing); Assert.AreEqual(rejected.job_id, repeated.job_id); Assert.AreEqual("failed", repeated.status); Assert.IsNull(store.ActiveId);
         }
+
+        [Test]
+        public void RecoveryAdoptsAValidExternallyRewrittenJournalAndKeepsBothSidesKeys()
+        {
+            var store = new ExecutionJobStore(root);
+            var common = Complete(store);
+            var other = new ExecutionJobStore(root);
+            var diskOnly = Complete(other, "disk-only");
+            string path = Path.Combine(root, "journal.json"), diskBytes = File.ReadAllText(path);
+            var hash = ExecutionJobStore.Hash("local");
+            Assert.AreEqual("EXECUTION_JOURNAL_UNAVAILABLE", (string)ExecutionJson.Object(
+                store.Admit(hash, "memory-only", "execute_code", 300, context, out _, out _))["code"]);
+            var memoryOnly = store.Find(null, "memory-only");
+            Assert.IsFalse(memoryOnly.executed.Value);
+            Assert.AreEqual(diskBytes, File.ReadAllText(path));
+
+            var recovered = ExecutionJson.Object(store.RecoverJournal());
+            Assert.IsTrue((bool)recovered["success"], recovered.ToString());
+            Assert.IsTrue((bool)recovered["data"]["adopted_external_journal"]);
+            Assert.AreEqual(0, (int)recovered["data"]["commands_replayed"]);
+            Assert.AreEqual(3, (int)recovered["data"]["protected_keys"]);
+            Assert.IsNull(store.ActiveId); Assert.IsNull(store.Error);
+
+            var fresh = new ExecutionJobStore(root);
+            Assert.IsNull(fresh.Error);
+            Assert.AreEqual(common.job_id, fresh.Find(null, "write-once").job_id);
+            Assert.AreEqual(diskOnly.job_id, fresh.Find(null, "disk-only").job_id);
+            Assert.AreEqual(42, (int)fresh.Read(diskOnly.job_id, null)["data"]["output"]["returnValue"]);
+            Assert.IsNull(fresh.Admit(hash, "memory-only", "execute_code", 300, context, out var repeated, out bool existing));
+            Assert.IsTrue(existing); Assert.AreEqual(memoryOnly.job_id, repeated.job_id);
+            Assert.IsFalse(repeated.executed.Value); Assert.IsNull(fresh.ActiveId);
+        }
+
+        [TestCase(false)][TestCase(true)]
+        public void RecoveryRetainsTheNewerCompatibleReceiptFromEitherSide(bool diskNewer)
+        {
+            var store = new ExecutionJobStore(root);
+            var shared = Complete(store);
+            var other = new ExecutionJobStore(root);
+            Complete(other, "external");
+            if (diskNewer)
+            {
+                other.Update(shared.job_id, x => x.persist_ms = 29);
+                other.Update(shared.job_id, x => x.persist_ms = 30);
+            }
+            LoseBaseline(store, shared);
+            Assert.IsTrue((bool)Recover(store)["success"]);
+            Assert.AreEqual(diskNewer ? 30 : 15, new ExecutionJobStore(root).Find(shared.job_id).persist_ms);
+        }
+
+        [TestCase("queued", "interrupted", false)]
+        [TestCase("executing", "outcome_unknown", null)]
+        [TestCase("serializing", "outcome_unknown", true)]
+        public void RecoveryClassifiesDiskOnlyUnfinishedReceiptsWithoutRescheduling(string phase, string expected, bool? executed)
+        {
+            var store = new ExecutionJobStore(root);
+            var shared = Complete(store);
+            var other = new ExecutionJobStore(root);
+            var signature = ExecutionJobStore.Hash("abandoned");
+            Assert.IsNull(other.Admit(signature, "abandoned", "execute_code", 300, context, out var abandoned, out _));
+            if (phase != "queued")
+                other.Update(abandoned.job_id, x =>
+                {
+                    x.status = "running"; x.phase = phase; x.executed = executed;
+                    x.execution_status = executed == true ? "returned" : "running";
+                });
+            LoseBaseline(store, shared);
+
+            Assert.IsTrue((bool)Recover(store)["success"]);
+            Assert.IsNull(store.ActiveId);
+            Assert.IsNull(store.Admit(signature, "abandoned", "execute_code", 300, context, out var receipt, out bool existing));
+            Assert.IsTrue(existing); Assert.AreEqual(expected, receipt.status);
+            Assert.AreEqual(abandoned.job_id, receipt.job_id); Assert.AreEqual(executed, receipt.executed);
+            Assert.AreEqual("recovered_without_replay", receipt.phase);
+            Assert.IsFalse(receipt.result_success);
+            Assert.IsNull(new ExecutionJobStore(root).ActiveId);
+        }
+
+        [TestCase(false)][TestCase(true)]
+        public void RecoveryRefusesConflictingKeyBindingsEvenForAnEvictedReceipt(bool tombstone)
+        {
+            var store = new ExecutionJobStore(root);
+            var shared = Complete(store);
+            var other = new ExecutionJobStore(root);
+            other.Forget(shared.job_id, true);
+            var conflict = Complete(other);
+            Assert.AreNotEqual(shared.job_id, conflict.job_id);
+            if (tombstone)
+            {
+                var json = JObject.Parse(File.ReadAllText(JournalPath));
+                ((JArray)json["jobs"]).Clear(); File.WriteAllText(JournalPath, json.ToString());
+                Assert.IsNull(new ExecutionJobStore(root).Error, "Tombstones with no receipt are valid journal history.");
+            }
+            LoseBaseline(store, shared); string before = File.ReadAllText(JournalPath);
+
+            var refused = Recover(store);
+            Assert.IsFalse((bool)refused["success"]);
+            Assert.AreEqual("KEY_BINDING_CONFLICT", IntegrityReason(refused));
+            Assert.AreEqual(before, File.ReadAllText(JournalPath));
+            Assert.AreEqual(shared.job_id, store.Find(null, "write-once").job_id);
+            Assert.IsNotNull(store.Error);
+            StringAssert.DoesNotContain("write-once", refused.ToString());
+        }
+
+        [TestCase("same_revision", "RECEIPT_REVISION_CONFLICT")]
+        [TestCase("changed_identity", "RECEIPT_IDENTITY_CONFLICT")]
+        [TestCase("lost_execution", "RECEIPT_EVIDENCE_CONFLICT")]
+        [TestCase("lost_result", "RECEIPT_EVIDENCE_CONFLICT")]
+        [TestCase("returned_to_queue", "RECEIPT_EVIDENCE_CONFLICT")]
+        public void RecoveryRefusesReceiptsWithContradictoryEvidence(string change, string reason)
+        {
+            var store = new ExecutionJobStore(root);
+            var shared = Complete(store);
+            var json = JObject.Parse(File.ReadAllText(JournalPath));
+            var receipt = (JObject)json["jobs"][0];
+            // LoseBaseline below advances the local revision once without saving.
+            receipt["revision"] = (int)receipt["revision"] + (change == "same_revision" ? 1 : 2);
+            switch (change)
+            {
+                case "same_revision": receipt["persist_ms"] = 99; break;
+                case "changed_identity": receipt["context"]["project_id"] = new string('b', 64); break;
+                case "lost_execution": receipt["executed"] = false; break;
+                case "lost_result": receipt["result_sha256"] = JValue.CreateNull(); break;
+                case "returned_to_queue": receipt["status"] = "queued"; break;
+            }
+            string newer = json.ToString();
+            File.WriteAllText(JournalPath, newer);
+            LoseBaseline(store, shared);
+
+            var refused = Recover(store);
+            Assert.IsFalse((bool)refused["success"]); Assert.AreEqual(reason, IntegrityReason(refused));
+            Assert.AreEqual(newer, File.ReadAllText(JournalPath));
+            Assert.AreEqual("completed", store.Find(shared.job_id).status);
+            Assert.IsTrue(store.Find(shared.job_id).executed.Value); Assert.IsNotNull(store.Error);
+        }
+
+        [Test]
+        public void RecoveryKeepsItsOldSnapshotWhenDiskChangesAgainDuringReplacement()
+        {
+            bool race = false; int racedWrites = 0; string racingBytes = null;
+            var store = new ExecutionJobStore(root, replace: (temporary, destination) =>
+            {
+                if (race)
+                {
+                    racedWrites++;
+                    File.WriteAllText(destination, racingBytes);
+                    throw new NativeIoError(1175);
+                }
+                File.Replace(temporary, destination, null);
+            });
+            var shared = Complete(store);
+            var other = new ExecutionJobStore(root);
+            var incoming = Complete(other, "incoming");
+            var subsequent = JObject.Parse(File.ReadAllText(JournalPath));
+            subsequent["jobs"][1]["revision"] = (int)subsequent["jobs"][1]["revision"] + 1;
+            subsequent["jobs"][1]["persist_ms"] = 40;
+            racingBytes = subsequent.ToString();
+            LoseBaseline(store, shared);
+            race = true;
+
+            var refused = Recover(store);
+            Assert.IsFalse((bool)refused["success"]); Assert.AreEqual("FILE_CHANGED", IntegrityReason(refused));
+            Assert.AreEqual(racingBytes, File.ReadAllText(JournalPath));
+            Assert.AreEqual(1, racedWrites); Assert.IsNull(store.Find(incoming.job_id)); Assert.IsNotNull(store.Error);
+            Assert.AreEqual(15, store.Find(shared.job_id).persist_ms);
+            race = false;
+            Assert.IsTrue((bool)Recover(store)["success"]);
+            Assert.AreEqual(40, store.Find(incoming.job_id).persist_ms);
+        }
+
+        [Test]
+        public void RecoveryFailureAfterCommitDoesNotExposeCandidateAndCanBeVerifiedLater()
+        {
+            bool unconfirmed = false;
+            var store = new ExecutionJobStore(root, replace: (temporary, destination) =>
+            {
+                File.Replace(temporary, destination, null);
+                if (unconfirmed) throw new UnauthorizedAccessException("PRIVATE /private/location");
+            });
+            var shared = Complete(store);
+            var other = new ExecutionJobStore(root);
+            var incoming = Complete(other, "incoming");
+            LoseBaseline(store, shared);
+            unconfirmed = true;
+            var failed = Recover(store);
+            Assert.IsFalse((bool)failed["success"]);
+            Assert.IsNull(store.Find(incoming.job_id)); Assert.IsNotNull(store.Error);
+            StringAssert.DoesNotContain("PRIVATE", failed.ToString());
+            Assert.AreEqual(15, new ExecutionJobStore(root).Find(shared.job_id).persist_ms);
+
+            unconfirmed = false;
+            Assert.IsTrue((bool)Recover(store)["success"]);
+            Assert.AreEqual(incoming.job_id, store.Find(null, "incoming").job_id);
+        }
+
+        [Test]
+        public void RecoveryKeepsAnExactBackupOfAdoptedLegacyBytes()
+        {
+            var store = new ExecutionJobStore(root);
+            var shared = Complete(store);
+            var other = new ExecutionJobStore(root);
+            var incoming = Complete(other, "incoming");
+            var json = JObject.Parse(File.ReadAllText(JournalPath));
+            json["jobs"] = new JObject
+            {
+                ["$type"] = "System.Collections.Generic.List`1[[Funplay.Editor.State.ExecutionJobRecord, Funplay.Editor]], mscorlib",
+                ["$values"] = json["jobs"].DeepClone()
+            };
+            File.WriteAllText(JournalPath, json.ToString(), new UTF8Encoding(true));
+            byte[] legacy = File.ReadAllBytes(JournalPath);
+            LoseBaseline(store, shared);
+
+            Assert.IsTrue((bool)Recover(store)["success"]);
+            Assert.IsInstanceOf<JArray>(JObject.Parse(File.ReadAllText(JournalPath))["jobs"]);
+            CollectionAssert.AreEqual(legacy, File.ReadAllBytes(Path.Combine(root, store.LegacyBackup)));
+            Assert.AreEqual(incoming.job_id, store.Find(null, "incoming").job_id);
+        }
+
+        [Test]
+        public void RecoveryCapsReceiptMetadataWithoutDeletingSnapshotsOrTombstones()
+        {
+            var store = new ExecutionJobStore(root, () => 1);
+            var oldest = Complete(store);
+            var disk = new ExecutionJournal();
+            var json = JObject.Parse(File.ReadAllText(JournalPath));
+            for (int i = 0; i < ExecutionJobStore.MaxRecords; ++i)
+            {
+                var job = json["jobs"][0].ToObject<ExecutionJobRecord>(ExecutionJson.Serializer());
+                job.job_id = Guid.NewGuid().ToString("N");
+                job.key_hash = null; job.created_ms = 2 + i; job.result_sha256 = null; job.result_bytes = 0;
+                disk.jobs.Add(job);
+            }
+            string resultPath = Path.Combine(root, oldest.job_id + ".result.json");
+            var snapshot = File.ReadAllBytes(resultPath);
+            File.WriteAllText(JournalPath, ExecutionJson.Serialize(disk));
+            LoseBaseline(store, oldest);
+
+            var recovered = Recover(store);
+            Assert.IsTrue((bool)recovered["success"], recovered.ToString());
+            Assert.AreEqual(ExecutionJobStore.MaxRecords, (int)recovered["data"]["records"]);
+            Assert.AreEqual(1, (int)recovered["data"]["evicted_receipts"]);
+            Assert.AreEqual(1, (int)recovered["data"]["protected_keys"]);
+            CollectionAssert.AreEqual(snapshot, File.ReadAllBytes(resultPath));
+            var fresh = new ExecutionJobStore(root);
+            Assert.AreEqual("EXECUTION_RECEIPT_EXPIRED", (string)ExecutionJson.Object(
+                fresh.Admit(ExecutionJobStore.Hash("same"), "write-once", "execute_code", 300, context, out _, out _))["code"]);
+        }
+
+        [Test]
+        public void RecoveryRefusesToDiscardKeysToFitTheCombinedHistory()
+        {
+            var store = new ExecutionJobStore(root);
+            var shared = Complete(store);
+            var disk = new ExecutionJournal();
+            for (int i = 0; i < ExecutionJobStore.MaxKeys; ++i)
+                disk.keys.Add(new ExecutionKeyRecord { key_hash = ExecutionJobStore.Hash("external " + i),
+                    request_hash = shared.request_hash, job_id = Guid.NewGuid().ToString("N"),
+                    instance_id = context.instance_id, source_tool = "execute_code" });
+            string original = ExecutionJson.Serialize(disk);
+            File.WriteAllText(JournalPath, original); LoseBaseline(store, shared);
+
+            var refused = Recover(store);
+            Assert.IsFalse((bool)refused["success"]);
+            Assert.AreEqual("PROTECTED_KEY_CAPACITY", IntegrityReason(refused));
+            Assert.AreEqual(original, File.ReadAllText(JournalPath));
+            Assert.AreEqual(shared.job_id, store.Find(null, "write-once").job_id);
+        }
+
+        [Test]
+        public void RecoveryRefusesResultQuotaOverflowWithoutDeletingCachedBytes()
+        {
+            var store = new ExecutionJobStore(root);
+            var shared = Complete(store);
+            var disk = new ExecutionJournal();
+            var completed = store.Find(shared.job_id);
+            for (int i = 0; i < 4; i++)
+            {
+                var job = ExecutionJson.Copy(completed);
+                job.job_id = Guid.NewGuid().ToString("N"); job.key_hash = null;
+                job.result_bytes = ToolResultSerializer.MaxBytes;
+                disk.jobs.Add(job);
+            }
+            string original = ExecutionJson.Serialize(disk);
+            File.WriteAllText(JournalPath, original); LoseBaseline(store, shared);
+            string resultPath = Path.Combine(root, shared.job_id + ".result.json");
+            var bytes = File.ReadAllBytes(resultPath);
+
+            var refused = Recover(store);
+            Assert.IsFalse((bool)refused["success"]); Assert.AreEqual("TRACKED_RESULT_CAPACITY", IntegrityReason(refused));
+            Assert.AreEqual(original, File.ReadAllText(JournalPath));
+            CollectionAssert.AreEqual(bytes, File.ReadAllBytes(resultPath));
+        }
+
+        [Test]
+        public void FailedForgetDoesNotRemoveProtectionFromSubsequentRecovery()
+        {
+            bool fail = false;
+            var store = new ExecutionJobStore(root, replace: (temp, destination) =>
+            {
+                if (fail) throw new NativeIoError(5);
+                File.Replace(temp, destination, null);
+            });
+            var shared = Complete(store); fail = true;
+            Assert.Throws<ExecutionStorageException>(() => store.Forget(shared.job_id, true));
+            Assert.AreEqual(shared.job_id, store.Find(null, "write-once").job_id);
+            fail = false; Assert.IsTrue((bool)Recover(store)["success"]);
+            var fresh = new ExecutionJobStore(root);
+            Assert.AreEqual(shared.job_id, fresh.Find(null, "write-once").job_id);
+        }
+
+        [Test]
+        public void RecoveryReportsAnOversizedFileWithAStableReason()
+        {
+            var store = new ExecutionJobStore(root);
+            var shared = Complete(store);
+            using (var file = new FileStream(JournalPath, FileMode.Open, FileAccess.Write))
+                file.SetLength(ExecutionAtomicFile.MaxJournalBytes + 1L);
+            Assert.Throws<InvalidDataException>(() => store.Update(shared.job_id, x => x.persist_ms = 1));
+            Assert.AreEqual("FILE_SIZE_LIMIT", (string)store.JournalDiagnostic["integrity_reason"]);
+            var refused = Recover(store);
+            Assert.IsFalse((bool)refused["success"]);
+            Assert.AreEqual("FILE_SIZE_LIMIT", IntegrityReason(refused));
+            Assert.AreEqual(ExecutionAtomicFile.MaxJournalBytes + 1L, new FileInfo(JournalPath).Length);
+        }
         [TestCase(false)][TestCase(true)] public void RecoveryDoesNotOverwriteAnExternallyChangedOrDeletedJournal(bool delete)
         {
             bool fail = false;
@@ -102,7 +435,9 @@ namespace Funplay.Editor.Tests
             store.FailInMemory(record.job_id, new ScriptExecutionTrace { Executed = true }, failure); fail = false;
             string path = Path.Combine(root, "journal.json"); if (delete) File.Delete(path); else File.AppendAllText(path, "changed externally");
             string expected = delete ? null : File.ReadAllText(path);
-            Assert.IsFalse((bool)ExecutionJson.Object(store.RecoverJournal())["success"]); Assert.IsNotNull(store.Error);
+            var refused = Recover(store);
+            Assert.IsFalse((bool)refused["success"]); Assert.IsNotNull(store.Error);
+            if (delete) Assert.AreEqual("FILE_MISSING", IntegrityReason(refused));
             if (delete) Assert.IsFalse(File.Exists(path)); else Assert.AreEqual(expected, File.ReadAllText(path));
         }
         [Test] public void RecoveringAnUnreadableJournalNeverTurnsAMissingFileIntoAnEmptyHistory()

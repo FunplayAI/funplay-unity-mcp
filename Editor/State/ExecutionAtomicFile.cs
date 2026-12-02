@@ -25,6 +25,18 @@ namespace Funplay.Editor.State
         private const int UnableToRemoveReplaced = 1175;
         private const int UnableToMoveReplacement = 1176;
         private const int UnableToMoveReplacementWithChangedState = 1177;
+        private static readonly object IntegrityReasonKey = new object();
+
+        // Keep the existing exception type and expose only a code supplied by our own checks.
+        // Exception messages may contain paths or project data and must not cross the protocol.
+        internal static InvalidDataException InvalidData(string reason, string message)
+        {
+            var error = new InvalidDataException(message);
+            error.Data[IntegrityReasonKey] = reason;
+            return error;
+        }
+        internal static string IntegrityReason(Exception error) => error.Data[IntegrityReasonKey] as string;
+
         internal static byte[] Read(string path, int limit = MaxJournalBytes)
         {
             // Allow atomic replacement by our writer on Windows; never hold a read handle
@@ -32,25 +44,40 @@ namespace Funplay.Editor.State
             using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
             using (var bytes = new MemoryStream())
             {
-                if (file.Length > limit) throw new InvalidDataException("Oversized execution file.");
+                if (file.Length > limit) throw InvalidData("FILE_SIZE_LIMIT", "Oversized execution file.");
                 var buffer = new byte[8192]; int count;
                 while ((count = file.Read(buffer, 0, Math.Min(buffer.Length, limit + 1 - (int)bytes.Length))) > 0)
-                { bytes.Write(buffer, 0, count); if (bytes.Length > limit) throw new InvalidDataException("Oversized execution file."); }
+                { bytes.Write(buffer, 0, count); if (bytes.Length > limit) throw InvalidData("FILE_SIZE_LIMIT", "Oversized execution file."); }
                 return bytes.ToArray();
             }
         }
+        internal static byte[] ReadIfPresent(string path)
+        {
+            try { return Read(path); }
+            catch (FileNotFoundException) { return null; }
+        }
         internal static void Check(string path, string expectedHash)
         {
-            if (expectedHash == null)
-            { if (File.Exists(path)) throw new InvalidDataException("Execution file appeared unexpectedly; preserved for review."); }
-            else if (!File.Exists(path) || ExecutionJobStore.HashBytes(Read(path)) != expectedHash)
-                throw new InvalidDataException("Execution file changed or disappeared; preserved for review.");
+            FileAttributes? attributes;
+            try { attributes = File.GetAttributes(path); }
+            catch (FileNotFoundException) { attributes = null; }
+            catch (DirectoryNotFoundException) { attributes = null; }
+            if (attributes.HasValue && (attributes.Value & FileAttributes.Directory) != 0)
+                throw InvalidData("FILE_NOT_REGULAR", "Execution file path is a directory.");
+            if (expectedHash == null && !attributes.HasValue) return;
+            if (expectedHash != null)
+            {
+                var bytes = attributes.HasValue ? ReadIfPresent(path) : null;
+                if (bytes == null) throw InvalidData("FILE_MISSING", "Execution file disappeared; preserved for review.");
+                if (ExecutionJobStore.HashBytes(bytes) == expectedHash) return;
+            }
+            throw InvalidData("FILE_CHANGED", "Execution file changed; preserved for review.");
         }
         internal static void Write(string path, string text, string role, string expectedHash,
             Action<string, string> replace = null)
         {
             var bytes = new UTF8Encoding(false).GetBytes(text);
-            if (bytes.Length > MaxJournalBytes) throw new InvalidDataException("Execution file exceeds the storage limit.");
+            if (bytes.Length > MaxJournalBytes) throw InvalidData("FILE_SIZE_LIMIT", "Execution file exceeds the storage limit.");
             string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             string operation = "write_temporary"; int attempts = 0;
             bool ownsTemporary = false, preserveTemporary = false;

@@ -58,7 +58,7 @@ namespace Funplay.Editor.Tools.Builtins
             [ToolParam("Optional namespaces for one CS0104 using-alias compile retry; cannot resolve CS0433.", Required = false)] string preferred_namespaces = null,
             [ToolParam("Unique recovery/idempotency key for this logical execution; repeated identical keys never replay retained or expired executions. Use a new key for a genuinely new operation.", Required = false)] string request_key = null,
             [ToolParam("Bounded response wait, 0..30 seconds, default 2. Waiting or disconnecting never cancels user code.", Required = false)] int wait_seconds = 2,
-            [ToolParam("start, cancel before user code, cleanup a terminal result, confirmed forget, or Full-only recover_journal after resolving storage errors (no task_id; preserves keys and never replays code). Reads/pagination use get_task.", Required = false)] string action = "start",
+            [ToolParam("start, cancel before user code, cleanup a terminal result, confirmed forget, or Full-only recover_journal (no task_id; reconciles compatible history, preserves keys, never replays code). Reads/pagination use get_task.", Required = false)] string action = "start",
             [ToolParam("execution:<id> for a control action", Required = false)] string task_id = null,
             [ToolParam("Cooperative preparation budget, 5..900 seconds. A synchronous Unity/user call cannot be force-stopped and may return after this budget.", Required = false)] int timeout_seconds = 300,
             [ToolParam("Required true only for action=forget. Removes retry protection: that key could execute again. Cleanup alone never forgets keys.", Required = false)] bool confirm_forget = false)

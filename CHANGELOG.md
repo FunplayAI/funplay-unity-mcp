@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.7.9] - 2026-12-01
+
+### Fixed
+
+- [Issue #65](https://github.com/FunplayAI/funplay-unity-mcp/issues/65): Full-only `execute_code(action=recover_journal)` can now reconcile a valid rewritten execution journal without a domain reload. It validates the exact disk bytes used as its write baseline, combines protected keys, and keeps newer compatible receipts without requeueing commands. The merged snapshot becomes visible only after a guarded atomic write and readback. Success reports `adopted_external_journal` and `evicted_receipts`.
+- Missing/corrupt history, inconsistent key bindings, contradictory receipts and over-limit unions still fail closed. Recovery never deletes result snapshots or forgets keys. When combined receipts exceed 128, only oldest terminal receipt metadata is evicted. The 4,096-key ceiling remains deliberate protection against replay after receipt expiry.
+- Added bounded `journal_diagnostic.integrity_reason` codes to distinguish changed, missing, oversized and conflicting journals without exposing raw exception messages or paths.
+
+### Skills and compatibility
+
+- Built-in `unity-mcp-workflow` v1.0.11 documents compatible journal recovery and when to stop. Update installed Project Skills after upgrading. `unity-ui-composition`, tool counts, exposure and the journal schema are unchanged.
+
+### Pull requests, issues and credits
+
+- Fixes [#65](https://github.com/FunplayAI/funplay-unity-mcp/issues/65); thanks to [@dehuaichendragonplus](https://github.com/dehuaichendragonplus) for diagnosing the hash mismatch and proposing reconciliation. The process responsible for the original rewrite was not established. No pull requests were merged.
+
+### Validation
+
+- The two-writer regression fails on v0.7.8 and passes with the fix. Additional tests cover compatible receipt revisions, conflicting keys/revisions, another rewrite during recovery, unconfirmed persistence, legacy byte backups, capacity limits and no replay.
+- On macOS, Unity 2022.3.62f3c1 / Input System 1.14.0 and Unity 6000.3.29f1 / Input System 1.20.1 each passed 1,063 tests with zero failures and one ffmpeg-dependent skip. The generated Codex workflow skill passed validation.
+
 ## [0.7.8] - 2026-11-23
 
 ### Fixed

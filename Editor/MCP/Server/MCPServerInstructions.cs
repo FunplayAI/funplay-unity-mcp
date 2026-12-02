@@ -38,6 +38,6 @@ namespace Funplay.Editor.MCP.Server
 - `get_console_logs` accepts `group_duplicates=true` to collapse spammy repeated logs and `filter_text` to narrow them.
 - Large screenshot results automatically fall back to a project-local file. Prefer `save_to_file` when the client can read local files, and use explicit width/height when only a small inline preview is needed.
 - Save only the assets you intentionally changed, then read them back to confirm the exact values.
-- On EXECUTION_JOURNAL_UNAVAILABLE preserve journal/results and keys; inspect journal_diagnostic. A journal write during serializing is not necessarily return-value serialization failure. After the actual storage problem is resolved, authorized Full-only execute_code(action=recover_journal) verifies retained history without replay; it cannot recreate missing/changed history or delete protection. Otherwise report the blocker. Never clear Library or repeat a write to recover.";
+- On EXECUTION_JOURNAL_UNAVAILABLE preserve journal/results and keys; inspect journal_diagnostic.integrity_reason when present. A journal write during serializing is not necessarily return-value serialization failure. Authorized Full-only execute_code(action=recover_journal) can reconcile compatible retained history without replay or key removal. Missing, invalid, conflicting or over-limit history stays blocked. Report the blocker; never clear Library, repeat a write or restart to bypass a conflict.";
     }
 }
