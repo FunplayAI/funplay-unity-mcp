@@ -13,6 +13,12 @@ namespace Funplay.Editor.State
         public bool refresh_assets;
         public int timeout_seconds, step;
         public double created_seconds, deadline_seconds, settle_since;
+        // Optional for schema compatibility with receipts written before process ownership
+        // was recorded. The original owner never changes when a later Editor interrupts it.
+        public int? editor_process_id;
+        public long? editor_process_start_ms;
+        public EditorOperationWriter last_writer;
+        public bool journal_persisted = true;
         public List<string> compilation_errors = new List<string>();
         public List<EditorOperationEvent> history = new List<EditorOperationEvent>();
         [JsonIgnore] public bool Terminal => status != "running";
@@ -21,6 +27,14 @@ namespace Funplay.Editor.State
     internal sealed class EditorOperationEvent
     {
         public string timestamp, phase, message;
+    }
+
+    internal sealed class EditorOperationWriter
+    {
+        public int process_id;
+        public long? process_start_ms;
+        public string editor_session, editor_epoch;
+        public bool is_asset_import_worker;
     }
 
     internal sealed class EditorOperationSnapshot
@@ -39,6 +53,7 @@ namespace Funplay.Editor.State
     {
         internal readonly List<EditorOperation> Operations;
         private readonly string session;
+        private readonly EditorOperationWriter writer;
         private readonly Action persist;
         internal EditorOperation Active => Operations.LastOrDefault(x => !x.Terminal);
 
@@ -47,17 +62,51 @@ namespace Funplay.Editor.State
                 (x.target == "edit" || x.target == "play") && x.step >= 0 && x.step <= 3 &&
                 x.timeout_seconds >= 5 && x.timeout_seconds <= 900 &&
                 !double.IsNaN(x.deadline_seconds) && !double.IsInfinity(x.deadline_seconds) &&
+                (!x.editor_process_id.HasValue || x.editor_process_id.Value > 0) &&
+                (!x.editor_process_start_ms.HasValue || x.editor_process_id.HasValue && x.editor_process_start_ms.Value > 0) &&
                 x.compilation_errors != null && x.history != null &&
                 new[] { "running", "ready", "failed", "cancelled", "interrupted" }.Contains(x.status)) &&
             records.Select(x => x.operation_id).Distinct().Count() == records.Count && records.Count(x => !x.Terminal) <= 1;
 
-        internal EditorOperationCoordinator(List<EditorOperation> operations, string session, Action persist, double now)
+        internal EditorOperationCoordinator(List<EditorOperation> operations, string session, Action persist, double now,
+            EditorOperationWriter writer = null)
         {
+            if (writer?.is_asset_import_worker == true)
+                throw new InvalidOperationException("Asset import workers do not own editor operations.");
             Operations = operations ?? new List<EditorOperation>();
             this.session = session;
             this.persist = persist;
-            foreach (var op in Operations.Where(x => !x.Terminal && x.editor_session != session))
-                Finish(op, "interrupted", "EDITOR_RESTARTED", "Editor session changed; no actions were replayed.", now);
+            this.writer = writer;
+            foreach (var op in Operations.Where(x => !x.Terminal))
+            {
+                var interruption = InterruptedOwner(op);
+                if (interruption != null)
+                {
+                    Finish(op, "interrupted", interruption, interruption == "EDITOR_RESTARTED"
+                        ? "Editor process changed; no actions were replayed."
+                        : "Editor process could not be verified; no actions were replayed.", now);
+                    continue;
+                }
+                // A legacy receipt with the same reload-stable SessionState token can be
+                // upgraded on its next write. PID + OS start time also survives token loss.
+                if (writer?.process_id > 0)
+                {
+                    op.editor_process_id = writer.process_id;
+                    op.editor_process_start_ms = writer.process_start_ms ?? op.editor_process_start_ms;
+                }
+                op.settle_since = 0;
+            }
+        }
+
+        private string InterruptedOwner(EditorOperation op)
+        {
+            if (!op.editor_process_id.HasValue)
+                return op.editor_session == session ? null : "EDITOR_RESTARTED"; // Legacy SessionState identity.
+            if (writer?.process_id > 0 && op.editor_process_id != writer.process_id)
+                return "EDITOR_RESTARTED";
+            if (writer?.process_start_ms != null && op.editor_process_start_ms.HasValue)
+                return op.editor_process_start_ms == writer.process_start_ms ? null : "EDITOR_RESTARTED";
+            return op.editor_session == session ? null : "EDITOR_PROCESS_UNVERIFIED";
         }
 
         internal EditorOperation Start(string target, bool refresh, int timeout, string key, double now)
@@ -79,6 +128,8 @@ namespace Funplay.Editor.State
             var op = new EditorOperation
             {
                 operation_id = Guid.NewGuid().ToString("N"), request_key = key, editor_session = session,
+                editor_process_id = writer?.process_id > 0 ? writer.process_id : (int?)null,
+                editor_process_start_ms = writer?.process_start_ms,
                 target = target, refresh_assets = refresh, timeout_seconds = timeout,
                 created_at = Timestamp(now), created_seconds = now, deadline_seconds = now + timeout
             };
@@ -111,7 +162,7 @@ namespace Funplay.Editor.State
                     op.step = 1;
                     if (s.is_playing && (op.refresh_assets || op.target == "edit"))
                     {
-                        Change(op, "exiting_play", "Exit requested; waiting for Edit Mode readback.", now);
+                        Change(op, "exiting_play", "Exit requested; waiting for Edit Mode readback.", now, force: true);
                         return EditorOperationAction.ExitPlay;
                     }
                     Persist(op, now);
@@ -119,7 +170,7 @@ namespace Funplay.Editor.State
                 case 1:
                     if (s.is_playing && (op.refresh_assets || op.target == "edit")) return EditorOperationAction.None;
                     op.step = 2;
-                    Change(op, op.refresh_assets ? "importing" : "verifying", null, now);
+                    Change(op, op.refresh_assets ? "importing" : "verifying", null, now, force: true);
                     if (op.refresh_assets) return EditorOperationAction.Refresh;
                     goto case 2;
                 case 2:
@@ -140,7 +191,7 @@ namespace Funplay.Editor.State
                     op.step = 3;
                     if (op.target == "play" && !s.is_playing)
                     {
-                        Change(op, "entering_play", "Play requested; waiting for Play Mode readback.", now);
+                        Change(op, "entering_play", "Play requested; waiting for Play Mode readback.", now, force: true);
                         return EditorOperationAction.EnterPlay;
                     }
                     Persist(op, now);
@@ -186,22 +237,34 @@ namespace Funplay.Editor.State
             op.status = status; op.error_code = code; op.finished_at = Timestamp(now);
             Change(op, status, message, now);
         }
-        private void Change(EditorOperation op, string phase, string message, double now)
+        private void Change(EditorOperation op, string phase, string message, double now, bool force = false)
         {
-            if (op.phase == phase && op.history.Count > 0) return;
+            // A status label can already have been observed while Unity was busy. Never
+            // deduplicate the durable step transition that authorizes a native action.
+            if (!force && !op.Terminal && op.phase == phase && op.history.Count > 0) return;
             op.phase = phase; op.message = message; op.updated_at = Timestamp(now);
-            op.history.Add(new EditorOperationEvent { phase = phase, message = message, timestamp = op.updated_at });
-            if (op.history.Count > 100) op.history.RemoveAt(0);
-            Persist(op, now);
+            var entry = new EditorOperationEvent { phase = phase, message = message, timestamp = op.updated_at };
+            op.history.Add(entry);
+            Persist(op, now, entry);
         }
 
-        private void Persist(EditorOperation op, double now)
+        private void Persist(EditorOperation op, double now, EditorOperationEvent unconfirmedEntry = null)
         {
+            var previousWriter = op.last_writer;
+            var trimmed = op.history.Count > 100 ? op.history[0] : null;
+            if (trimmed != null) op.history.RemoveAt(0);
+            op.last_writer = writer;
+            op.journal_persisted = true;
             try { persist(); }
             catch
             {
                 // The attempted transition is not durable. In particular, a failed start
-                // must not leave a runnable receipt, and a failed final save is not "ready".
+                // must not leave a runnable receipt, and a failed final save isn't "ready"
+                // even in the history. Current native Editor state remains independent.
+                if (unconfirmedEntry != null) op.history.Remove(unconfirmedEntry);
+                if (trimmed != null) op.history.Insert(0, trimmed);
+                op.last_writer = previousWriter;
+                op.journal_persisted = false;
                 op.status = op.phase = "failed";
                 op.error_code = "OPERATION_JOURNAL_UNAVAILABLE";
                 op.message = "Operation state could not be persisted. No further steps will be dispatched.";

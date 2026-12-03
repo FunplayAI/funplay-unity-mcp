@@ -169,12 +169,24 @@ no delete-then-move fallback or automatic change to permissions. See Microsoft's
 [ReplaceFileW return values](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew#return-value).
 The specific Windows cause behind #63 was not established to be the same as #64.
 
-`prepare_editor` uses the same guarded writer for its own bounded operation journal.
-If persistence cannot be confirmed, further steps are not dispatched and the failed
-transition is not reported as ready. Inspect the retained receipt and `journal_diagnostic`
-(`file_role=editor_operation_journal`). The execution-journal command below does not
-recover the separate preparation journal; resolve its storage problem before restarting
-or initiating a new preparation.
+`prepare_editor` uses the same guarded writer for its own bounded operation journal
+(`Library/FunplayMcp/Operations/editor-operations.json`). Only the main Editor process
+loads, recovers or writes it; Unity Asset Import Workers do not participate. A domain reload
+within the same process resumes the original operation ID and persisted step. New receipts
+identify the owning process by PID and OS start time when available; older receipts use
+the existing reload-stable session token. A different process interrupts an unfinished
+receipt as `EDITOR_RESTARTED` without dispatching further steps. If known ownership cannot
+be verified, it stops with `EDITOR_PROCESS_UNVERIFIED`.
+
+Poll the original ID/key after reconnecting. Check both `operation.journal_persisted`
+and `operation.status`, then verify `current_editor.ready` and the requested mode. Native
+Unity may have already transitioned even when saving that evidence fails. A failed write
+or readback stops further dispatch without recording an unconfirmed `ready` event. The
+retained `last_writer` and sanitized `journal_diagnostic.writer` identify the process,
+start time (UTC Unix milliseconds), Editor session and domain epoch. The diagnostics
+distinguish detected file changes from native replacement failures. See
+[#66 (operation ownership through reload)](https://github.com/FunplayAI/funplay-unity-mcp/issues/66).
+The execution-journal command below does not recover this separate preparation journal.
 
 After resolving file access errors, or for a compatible journal rewrite, a deliberately
 exposed Full operator can call:

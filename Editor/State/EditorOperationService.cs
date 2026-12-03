@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using Funplay.Editor.MCP.Server;
 using Funplay.Editor.Tools.Helpers;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
@@ -16,8 +17,10 @@ namespace Funplay.Editor.State
     internal static class EditorOperationService
     {
         private const string SessionKey = "Funplay.EditorOperation.Session";
-        internal static readonly string JournalPath = Path.Combine(Path.GetDirectoryName(Application.dataPath), "Library/FunplayMcp/Operations/editor-operations.json");
-        private static readonly EditorOperationJournal Journal = new EditorOperationJournal(JournalPath);
+        internal static readonly string JournalPath;
+        private static readonly EditorOperationJournal Journal;
+        private static readonly bool IsImportWorker;
+        private static readonly EditorOperationWriter Writer;
         private static readonly List<EditorOperation> Operations;
         private static readonly EditorOperationCoordinator Coordinator;
         private static Task<EditorRefreshResult> refreshTask;
@@ -26,25 +29,34 @@ namespace Funplay.Editor.State
         internal static string JournalError { get; private set; }
         private static JObject journalDiagnostic;
         internal static double Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000d;
-        internal static bool HasActive => Coordinator.Active != null;
-        internal static string ActiveId => Coordinator.Active?.operation_id;
+        internal static bool HasActive => Coordinator?.Active != null;
+        internal static string ActiveId => Coordinator?.Active?.operation_id;
 
         static EditorOperationService()
         {
+            // Unity runs InitializeOnLoad in asset import workers as well. They share the
+            // project's Library but don't share the main Editor's SessionState. Refuse
+            // ownership before touching the journal or registering any lifecycle callbacks.
+            IsImportWorker = AssetDatabase.IsAssetImportWorkerProcess();
+            if (IsImportWorker) return;
             var session = SessionState.GetString(SessionKey, "");
             if (string.IsNullOrEmpty(session)) { session = Guid.NewGuid().ToString("N"); SessionState.SetString(SessionKey, session); }
+            Writer = CaptureWriter(session);
+            JournalPath = Path.Combine(Path.GetDirectoryName(Application.dataPath), "Library/FunplayMcp/Operations/editor-operations.json");
+            Journal = new EditorOperationJournal(JournalPath);
             Operations = new List<EditorOperation>();
             try
             {
                 Operations = Journal.Load();
             }
             catch (Exception ex) { RecordJournalFailure("load_operation_journal", ex); }
-            try { Coordinator = new EditorOperationCoordinator(Operations, session, Save, Now); }
+            try { Coordinator = new EditorOperationCoordinator(Operations, session, Save, Now, Writer); }
             catch (Exception ex)
             {
-                // Keep diagnostics callable even when a restarted operation cannot be persisted.
-                Operations = new List<EditorOperation>(); RecordJournalFailure("recover_operation_journal", ex);
-                Coordinator = new EditorOperationCoordinator(Operations, session, Save, Now);
+                // The failed transition is already terminal in memory. Preserve its ID and
+                // prior history for readers, and keep admission closed.
+                RecordJournalFailure("recover_operation_journal", ex);
+                Coordinator = new EditorOperationCoordinator(Operations, session, Save, Now, Writer);
             }
             recoveredRefresh = Coordinator.Active?.step == 2 && Coordinator.Active.refresh_assets;
             EditorApplication.update += Tick;
@@ -63,7 +75,7 @@ namespace Funplay.Editor.State
             compilation_failed = state.compilation_failed, refresh_pending = state.refresh_pending,
             refresh_error = state.refresh_error, ready = state.ready,
             readiness_scope = "editor_import_compile_mode_only", player = PlayerLoopWitness.Snapshot(),
-            context = Funplay.Editor.MCP.Server.MCPProjectContext.Current
+            context = MCPProjectContext.Current
             };
         }
         internal static EditorOperationSnapshot Snapshot() => new EditorOperationSnapshot
@@ -77,6 +89,7 @@ namespace Funplay.Editor.State
         };
         internal static object Start(string target, bool refresh, int timeout, string key)
         {
+            if (IsImportWorker) return ImportWorkerUnavailable();
             if (JournalError != null) return JournalUnavailable();
             try
             {
@@ -95,14 +108,17 @@ namespace Funplay.Editor.State
         }
         internal static object Get(string id, string key)
         {
+            if (IsImportWorker) return ImportWorkerUnavailable();
             if (string.IsNullOrWhiteSpace(id) && string.IsNullOrWhiteSpace(key)) return Response.Error("OPERATION_ID_OR_REQUEST_KEY_REQUIRED");
             var op = Operations.LastOrDefault(x => (string.IsNullOrEmpty(id) || x.operation_id == id) && (string.IsNullOrEmpty(key) || x.request_key == key));
-            return op == null ? Response.Error("OPERATION_NOT_FOUND", new { retained = 32 }) : Receipt(op);
+            if (op != null) return Receipt(op);
+            return JournalError == null ? Response.Error("OPERATION_NOT_FOUND", new { retained = 32 }) : JournalUnavailable();
         }
-        internal static object List() => Response.Success("Recent editor operations (newest first).", new
+        internal static object List() => IsImportWorker ? ImportWorkerUnavailable() : Response.Success("Recent editor operations (newest first).", new
         { operations = Operations.AsEnumerable().Reverse().ToArray(), current_editor = CurrentEditor(), journal_path = JournalPath, journal_error = JournalError, journal_diagnostic = journalDiagnostic });
         internal static object Cancel(string id)
         {
+            if (IsImportWorker) return ImportWorkerUnavailable();
             var op = Operations.LastOrDefault(x => x.operation_id == id);
             if (op == null) return Response.Error("OPERATION_NOT_FOUND");
             if (JournalError != null) return JournalUnavailable();
@@ -158,11 +174,35 @@ namespace Funplay.Editor.State
         private static object JournalUnavailable() => Response.Error("OPERATION_JOURNAL_UNAVAILABLE",
             new { detail = JournalError, journal_path = JournalPath, journal_diagnostic = journalDiagnostic });
 
+        private static object ImportWorkerUnavailable() => Response.Error("EDITOR_OPERATION_IMPORT_WORKER",
+            new { is_asset_import_worker = true, journal_accessed = false });
+
+        private static EditorOperationWriter CaptureWriter(string session)
+        {
+            var writer = new EditorOperationWriter { editor_session = session, editor_epoch = MCPProjectContext.Current.editor_epoch };
+            using (var process = System.Diagnostics.Process.GetCurrentProcess())
+            {
+                writer.process_id = process.Id;
+                try
+                {
+                    var start = new DateTimeOffset(process.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds();
+                    if (start > 0) writer.process_start_ms = start;
+                }
+                catch (Exception ex) when (ex is System.ComponentModel.Win32Exception || ex is InvalidOperationException ||
+                    ex is NotSupportedException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
+                { /* SessionState still identifies a continuous Editor session. */ }
+            }
+            return writer;
+        }
+
         private static void RecordJournalFailure(string stage, Exception error)
         {
             JournalError = "Editor operation journal unavailable (" + error.GetType().Name + ").";
             journalDiagnostic = OperationDiagnostic.Capture(stage, error);
             journalDiagnostic.Remove("stack_methods");
+            var reason = ExecutionAtomicFile.IntegrityReason(error is ExecutionStorageException storage ? storage.InnerException : error);
+            if (reason != null) journalDiagnostic["integrity_reason"] = reason;
+            journalDiagnostic["writer"] = ExecutionJson.Object(Writer);
         }
 
         private static void Save()

@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Funplay.Editor.State;
 using Newtonsoft.Json;
 using NUnit.Framework;
@@ -126,6 +127,125 @@ namespace Funplay.Editor.Tests
             Assert.AreEqual("EDITOR_RESTARTED", op.error_code);
             Assert.AreEqual(EditorOperationAction.None, fresh.Tick(state, 103));
         }
+        private static EditorOperationWriter Writer(int process, long? started, string session, string epoch) =>
+            new EditorOperationWriter { process_id = process, process_start_ms = started, editor_session = session, editor_epoch = epoch };
+
+        [Test]
+        public void SameProcessSurvivesReloadEvenIfTheSessionTokenChanged()
+        {
+            var owner = Writer(123, 123000, "original", "before");
+            var before = new EditorOperationCoordinator(records, owner.editor_session, () => saves++, 100, owner);
+            var op = before.Start("play", true, 30, "same-process", 100);
+            Assert.AreEqual(EditorOperationAction.Refresh, before.Tick(state, 101));
+            before.Reload(102);
+            var restored = ExecutionJson.Copy(new { rows = records }).rows;
+            var reloaded = Writer(123, 123000, "missing-token-recreated", "after");
+            var fresh = new EditorOperationCoordinator(restored, reloaded.editor_session, () => saves++, 103, reloaded);
+            var resumed = fresh.Active;
+            Assert.IsNotNull(resumed); Assert.AreEqual(op.operation_id, resumed.operation_id);
+            Assert.AreEqual("reloading", resumed.phase); Assert.AreEqual(2, resumed.step);
+            Assert.AreEqual(130, resumed.deadline_seconds);
+            Assert.AreEqual(EditorOperationAction.None, fresh.Tick(state, 104));
+            Assert.AreEqual(EditorOperationAction.EnterPlay, fresh.Tick(state, 105));
+            Assert.AreEqual("after", resumed.last_writer.editor_epoch);
+            Assert.AreEqual("original", resumed.editor_session);
+            Assert.AreEqual("missing-token-recreated", resumed.last_writer.editor_session);
+        }
+
+        [TestCase(124, 1000L)]
+        [TestCase(123, 2000L)]
+        public void RealProcessChangeInterruptsEvenWithAReusedSessionOrPid(int newPid, long newStarted)
+        {
+            var owner = Writer(123, 1000, "same-token", "before");
+            var first = new EditorOperationCoordinator(records, owner.editor_session, () => saves++, 100, owner);
+            var op = first.Start("play", true, 30, "restarted", 100);
+            var other = Writer(newPid, newStarted, "same-token", "after");
+            var loaded = new EditorOperationCoordinator(records, other.editor_session, () => saves++, 101, other);
+            Assert.IsNull(loaded.Active);
+            Assert.AreEqual("interrupted", op.status);
+            Assert.AreEqual("EDITOR_RESTARTED", op.error_code);
+            Assert.AreEqual(EditorOperationAction.None, loaded.Tick(state, 104));
+            Assert.AreSame(op, loaded.Start("play", true, 30, "restarted", 105));
+            Assert.AreEqual(1, op.history.Count(x => x.phase == "interrupted"));
+            Assert.AreEqual(123, op.editor_process_id);
+            Assert.AreEqual(newPid, op.last_writer.process_id);
+            Assert.AreEqual(newStarted, op.last_writer.process_start_ms);
+            Assert.IsTrue(op.journal_persisted);
+        }
+
+        [Test]
+        public void CompatibleLegacyReceiptIsStampedOnTheNextSave()
+        {
+            var op = coordinator.Start("edit", false, 30, "legacy", 100);
+            Assert.IsNull(op.editor_process_id);
+            var current = Writer(123, 123000, "session", "current");
+            var loaded = new EditorOperationCoordinator(records, "session", () => saves++, 101, current);
+            Assert.AreSame(op, loaded.Active);
+            loaded.Reload(102);
+            Assert.AreEqual(123, op.editor_process_id);
+            Assert.AreEqual(123000, op.editor_process_start_ms);
+            Assert.AreEqual("current", op.last_writer.editor_epoch);
+        }
+
+        [Test]
+        public void LostProcessEvidenceIsNotReportedAsAConfirmedRestart()
+        {
+            var owner = Writer(123, 123000, "before", "original");
+            var first = new EditorOperationCoordinator(records, owner.editor_session, () => saves++, 100, owner);
+            var op = first.Start("play", true, 30, "unknown", 100);
+            var unreadable = Writer(123, null, "after", "new-domain");
+            var loaded = new EditorOperationCoordinator(records, unreadable.editor_session, () => saves++, 101, unreadable);
+            Assert.AreEqual("interrupted", op.status);
+            Assert.AreEqual("EDITOR_PROCESS_UNVERIFIED", op.error_code);
+            Assert.AreEqual(EditorOperationAction.None, loaded.Tick(state, 105));
+        }
+
+        [Test]
+        public void WorkerCannotRecoverOrPersistEvenIfHandedAnActiveReceipt()
+        {
+            var op = coordinator.Start("play", true, 30, "main", 100);
+            int before = saves;
+            var worker = Writer(567, 123000, "worker", "worker");
+            worker.is_asset_import_worker = true;
+            Assert.Throws<InvalidOperationException>(() =>
+                new EditorOperationCoordinator(records, worker.editor_session, () => saves++, 101, worker));
+            Assert.AreEqual(before, saves);
+            Assert.AreEqual("running", op.status);
+            Assert.AreSame(op, coordinator.Active);
+        }
+
+        [TestCase("refresh")]
+        [TestCase("exit")]
+        [TestCase("enter")]
+        public void APreviouslyObservedPhaseDoesNotSkipPersistingTheDispatchedStep(string action)
+        {
+            int persistedStep = -1;
+            var machine = new EditorOperationCoordinator(records, "session", () => persistedStep = records[0].step, 100);
+            var op = machine.Start(action == "enter" ? "play" : "edit", action == "refresh", 30, "duplicate-phase", 100);
+            var expected = EditorOperationAction.Refresh;
+            switch (action)
+            {
+                case "refresh":
+                    state.is_updating = true; machine.Tick(state, 101); state.is_updating = false;
+                    Assert.AreEqual("importing", op.phase);
+                    break;
+                case "exit":
+                    state.is_playing = true; state.is_changing_play_mode = true; machine.Tick(state, 101);
+                    state.is_changing_play_mode = false;
+                    Assert.AreEqual("exiting_play", op.phase);
+                    expected = EditorOperationAction.ExitPlay;
+                    break;
+                case "enter":
+                    machine.Tick(state, 101);
+                    state.is_changing_play_mode = true; machine.Tick(state, 102);
+                    state.is_changing_play_mode = false; machine.Tick(state, 103);
+                    Assert.AreEqual("entering_play", op.phase);
+                    expected = EditorOperationAction.EnterPlay;
+                    break;
+            }
+            Assert.AreEqual(expected, machine.Tick(state, 104));
+            Assert.AreEqual(op.step, persistedStep, "The step must be durable before any side effect.");
+        }
         [Test] public void BusyEditorResetsStabilityAndDoesNotFinishEarly()
         {
             var op = coordinator.Start("edit", false, 30, null, 100);
@@ -142,6 +262,7 @@ namespace Funplay.Editor.Tests
             Assert.Throws<IOException>(() => failing.Tick(state, 101));
             Assert.IsTrue(op.Terminal);
             Assert.AreEqual("OPERATION_JOURNAL_UNAVAILABLE", op.error_code);
+            Assert.IsFalse(op.journal_persisted);
             Assert.AreEqual(EditorOperationAction.None, failing.Tick(state, 102));
         }
 
@@ -168,6 +289,9 @@ namespace Funplay.Editor.Tests
             Assert.Throws<IOException>(() => withFailure.Tick(state, 103));
             Assert.AreEqual("failed", op.status);
             Assert.AreEqual("OPERATION_JOURNAL_UNAVAILABLE", op.error_code);
+            Assert.IsFalse(op.journal_persisted);
+            Assert.IsFalse(op.history.Any(x => x.phase == "ready"));
+            Assert.AreEqual(1, op.history.Count(x => x.phase == "failed"));
         }
 
         private sealed class ReplaceError : IOException
@@ -248,15 +372,15 @@ namespace Funplay.Editor.Tests
             finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
         }
 
-        [Test]
-        public void CorruptOperationJournalCannotBeReplacedByAnEmptyHistory()
+        [TestCase("[null]")]
+        [TestCase("null")]
+        public void CorruptOperationJournalCannotBeReplacedByAnEmptyHistory(string invalid)
         {
             var root = Path.Combine(Path.GetTempPath(), "FunplayOperationJournal_" + Guid.NewGuid().ToString("N"));
             var path = Path.Combine(root, "editor-operations.json");
             Directory.CreateDirectory(root);
             try
             {
-                const string invalid = "[null]";
                 File.WriteAllText(path, invalid);
                 var journal = new EditorOperationJournal(path);
                 Assert.Throws<InvalidDataException>(() => journal.Load());
@@ -265,6 +389,37 @@ namespace Funplay.Editor.Tests
                 Assert.IsEmpty(Directory.GetFiles(root, "*.tmp"));
             }
             finally { Directory.Delete(root, true); }
+        }
+
+        [Test]
+        public void APostWriteConflictNeverReportsTerminalReadinessAsPersisted()
+        {
+            var root = Path.Combine(Path.GetTempPath(), "FunplayOperationJournal_" + Guid.NewGuid().ToString("N"));
+            var path = Path.Combine(root, "editor-operations.json");
+            try
+            {
+                string external = null;
+                var journal = new EditorOperationJournal(path, (temporary, target) =>
+                {
+                    bool final = File.ReadAllText(temporary).Contains("\"status\": \"ready\"");
+                    if (final) external = File.ReadAllText(target) + "\n";
+                    File.Replace(temporary, target, null);
+                    if (final) File.WriteAllText(target, external);
+                });
+                var loaded = journal.Load();
+                var machine = new EditorOperationCoordinator(loaded, "session", () => journal.Save(loaded), 100);
+                var op = machine.Start("edit", false, 30, "readback", 100);
+                machine.Tick(state, 101); machine.Tick(state, 102);
+                var fault = Assert.Throws<ExecutionStorageException>(() => machine.Tick(state, 103));
+                Assert.AreEqual("verify_written", fault.Operation);
+                Assert.AreEqual("FILE_CHANGED", ExecutionAtomicFile.IntegrityReason(fault.InnerException));
+                Assert.IsFalse(op.journal_persisted);
+                Assert.IsFalse(op.history.Any(x => x.phase == "ready"));
+                Assert.AreEqual("failed", op.status);
+                Assert.AreEqual(external, File.ReadAllText(path));
+                Assert.AreEqual("running", new EditorOperationJournal(path).Load()[0].status);
+            }
+            finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
         }
         [Test] public void ReadinessIsCurrentNotHistorical()
         {

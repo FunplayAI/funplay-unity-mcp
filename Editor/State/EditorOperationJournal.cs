@@ -24,15 +24,17 @@ namespace Funplay.Editor.State
         internal List<EditorOperation> Load()
         {
             loaded = false;
-            byte[] bytes = File.Exists(path) ? ExecutionAtomicFile.Read(path) : null;
+            byte[] bytes;
+            try { bytes = ExecutionAtomicFile.ReadIfPresent(path); }
+            catch (DirectoryNotFoundException) { bytes = null; } // First load in a fresh project.
             var operations = new List<EditorOperation>();
             if (bytes != null)
             {
                 using (var input = new MemoryStream(bytes))
                 using (var reader = new StreamReader(input, detectEncodingFromByteOrderMarks: true))
-                    operations = JsonConvert.DeserializeObject<List<EditorOperation>>(reader.ReadToEnd()) ?? operations;
+                    operations = JsonConvert.DeserializeObject<List<EditorOperation>>(reader.ReadToEnd());
                 if (!EditorOperationCoordinator.ValidJournal(operations))
-                    throw new InvalidDataException("Invalid operation journal; no actions will be replayed.");
+                    throw ExecutionAtomicFile.InvalidData("OPERATION_JOURNAL_INVALID", "Invalid operation journal; no actions will be replayed.");
             }
             persistedHash = bytes == null ? null : ExecutionJobStore.HashBytes(bytes);
             loaded = true;
@@ -45,7 +47,11 @@ namespace Funplay.Editor.State
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             var text = JsonConvert.SerializeObject(operations, Formatting.Indented);
             ExecutionAtomicFile.Write(path, text, "editor_operation_journal", persistedHash, replaceFile);
-            persistedHash = ExecutionJobStore.Hash(text);
+            var writtenHash = ExecutionJobStore.Hash(text);
+            try { ExecutionAtomicFile.Check(path, writtenHash); }
+            catch (Exception ex) when (ex is InvalidDataException || ex is IOException || ex is UnauthorizedAccessException)
+            { throw new ExecutionStorageException("verify_written", "editor_operation_journal", 0, ex); }
+            persistedHash = writtenHash;
         }
     }
 }

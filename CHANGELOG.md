@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.7.10] - 2026-12-03
+
+### Fixed
+
+- [Issue #66](https://github.com/FunplayAI/funplay-unity-mcp/issues/66): Unity Asset Import Workers no longer open or recover the `prepare_editor` journal or subscribe to its lifecycle callbacks. The main Editor resumes the original receipt across a script domain reload. A different process interrupts unfinished receipts without replay. New receipts capture PID and OS start time; legacy receipts remain readable using the Editor session token.
+- Preparation now verifies saved bytes and persists every native action's step even when Unity has already reported the same phase label. Failed or conflicting persistence stops further dispatch; it does not expose unverified readiness, and it preserves retained receipts for diagnosis. `operation.journal_persisted`, `last_writer` and a sanitized writer/integrity diagnostic distinguish storage faults from native Editor readiness.
+
+### Pull requests, issues and credits
+
+- Fixes [#66](https://github.com/FunplayAI/funplay-unity-mcp/issues/66), reported by [@solaceyyyy](https://github.com/solaceyyyy). The preparation journal is separate from the `execute_code` journal fixed in #65. No pull requests were merged; tool counts, exposure and built-in Skills versions are unchanged.
+
+### Validation
+
+- On macOS, real import workers reproduce the false interruption and pre-replace conflict on v0.7.9. With the patch, both workers skip journal ownership and the main Editor can still persist the same task. This verifies one causal path; the exact Windows/Tuanjie incident was not reproduced on its original platform.
+- Unity 2022.3.62f3c1 and Unity 6000.3.29f1 each passed 1,074 tests with zero failures and one ffmpeg-dependent skip. Coverage includes process/PID reuse, same-process reload, legacy receipts, durable action steps and storage conflicts before and after replacement.
+
 ## [0.7.9] - 2026-12-01
 
 ### Fixed
