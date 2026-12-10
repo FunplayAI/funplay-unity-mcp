@@ -76,7 +76,7 @@ Or add the scoped registry manually in `Packages/manifest.json`:
     }
   ],
   "dependencies": {
-    "com.gamebooom.unity.mcp": "0.7.10"
+    "com.gamebooom.unity.mcp": "0.8.0"
   }
 }
 ```
@@ -474,7 +474,7 @@ Names and argument names must match `[a-z][a-z0-9_-]{0,63}`. Required, unknown, 
 
 ## Built-in Tools
 
-Version 0.7.10 includes **185 tool functions** across 43 modules, with 40 high-frequency tools exposed by default. See [execution trust and verification](Documentation~/execution-trust.md) for journal compatibility/recovery, recoverable execution tasks, bounded JSON snapshots, identity migration, strict input, owned cleanup, reference preservation and evidence reuse.
+Version 0.8.0 includes **185 tool functions** across 43 modules, with 40 high-frequency tools exposed by default. See [execution trust and verification](Documentation~/execution-trust.md) for journal compatibility/recovery, recoverable execution tasks, bounded JSON snapshots, identity migration, strict input, owned cleanup, reference preservation and evidence reuse.
 
 Project-specific `execute_code` calls now journal a task before running. Use a unique `request_key` and recover lost responses through `get_task(kind=execution)`; serialization failures and transport timeouts do not mean a write was rolled back. Large JSON results use hashed item/text pages instead of truncation or re-execution. Update the built-in Project Skills after upgrading.
 
@@ -485,6 +485,8 @@ Version 0.7.8 handles transient Windows replacement error 1175 ([#64](https://gi
 Version 0.7.9 lets authorized Full operators recover a valid rewritten execution journal ([#65](https://github.com/FunplayAI/funplay-unity-mcp/issues/65)) without reloading the Editor. Compatible receipts and keys are reconciled without replay; missing files, conflicting evidence and storage limits remain blockers.
 
 Version 0.7.10 restricts `prepare_editor` journal ownership to the main Editor process ([#66](https://github.com/FunplayAI/funplay-unity-mcp/issues/66)). Poll the original ID or key across a domain reload; the verified receipt indicates whether its latest transition was persisted. A real Editor restart interrupts unfinished tasks without replay.
+
+Version 0.8.0 applies the import-worker exclusion to the separate `execute_code` journal as well. This prevents a worker from treating the main Editor's running command as abandoned. Confirmed journal writes now carry the Editor's PID, OS start time when available, session and domain epoch. Existing journals and protected keys remain readable. `FILE_CHANGED` still prevents overwriting a changed journal; upgrading cannot reconstruct missing results or replay interrupted commands.
 
 | Category | Tools |
 |----------|-------|

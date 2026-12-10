@@ -15,6 +15,7 @@ fi
 usage() {
   cat <<'EOF'
 Usage: scripts/release.sh <version> [options]
+       scripts/release.sh --next-version
 
 Local release helper for Funplay Unity MCP.
 
@@ -38,6 +39,7 @@ Options:
   --no-export          Skip unitypackage export; validates an existing package if present
   --no-wrapper         Skip wrapper version bump and dotnet pack
   --dry-run            Print major actions without mutating files or publishing
+  --next-version       Print the next routine version from package.json and exit
   -h, --help           Show this help
 
 Environment:
@@ -63,9 +65,26 @@ if [[ -z "$VERSION" || "$VERSION" == "-h" || "$VERSION" == "--help" ]]; then
   usage
   exit 0
 fi
+if [[ "$VERSION" == "--next-version" ]]; then
+  [[ $# -eq 1 ]] || fail "--next-version takes no other arguments"
+  command -v node >/dev/null 2>&1 || fail "missing required command: node"
+  node - "$ROOT/package.json" <<'NODE'
+const { version } = require(process.argv[2]);
+const parts = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(version);
+if (!parts) throw new Error("Invalid package version: " + version);
+let [major, minor, patch] = parts.slice(1).map(BigInt);
+// Also handle the last multi-digit patch (0.7.10) when moving to the new policy.
+if (patch >= 9n) { patch = 0n; minor += 1n; }
+else { patch += 1n; }
+if (minor >= 10n) { major += 1n; minor = 0n; patch = 0n; }
+process.stdout.write(`${major}.${minor}.${patch}\n`);
+NODE
+  exit
+fi
 shift || true
 
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]] || fail "invalid version: $VERSION"
+VERSION_PATTERN='^(0|[1-9][0-9]*)\.[0-9]\.[0-9](-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+[[ "$VERSION" =~ $VERSION_PATTERN ]] || fail "invalid release version: $VERSION; minor and patch are single digits (for example, 0.8.9 -> 0.9.0)"
 
 RUN_TESTS=1
 EXPORT_PACKAGE=1

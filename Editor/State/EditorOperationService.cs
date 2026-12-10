@@ -20,7 +20,7 @@ namespace Funplay.Editor.State
         internal static readonly string JournalPath;
         private static readonly EditorOperationJournal Journal;
         private static readonly bool IsImportWorker;
-        private static readonly EditorOperationWriter Writer;
+        private static readonly EditorJournalWriter Writer;
         private static readonly List<EditorOperation> Operations;
         private static readonly EditorOperationCoordinator Coordinator;
         private static Task<EditorRefreshResult> refreshTask;
@@ -41,7 +41,7 @@ namespace Funplay.Editor.State
             if (IsImportWorker) return;
             var session = SessionState.GetString(SessionKey, "");
             if (string.IsNullOrEmpty(session)) { session = Guid.NewGuid().ToString("N"); SessionState.SetString(SessionKey, session); }
-            Writer = CaptureWriter(session);
+            Writer = EditorJournalWriter.Capture(session, MCPProjectContext.Current.editor_epoch);
             JournalPath = Path.Combine(Path.GetDirectoryName(Application.dataPath), "Library/FunplayMcp/Operations/editor-operations.json");
             Journal = new EditorOperationJournal(JournalPath);
             Operations = new List<EditorOperation>();
@@ -176,24 +176,6 @@ namespace Funplay.Editor.State
 
         private static object ImportWorkerUnavailable() => Response.Error("EDITOR_OPERATION_IMPORT_WORKER",
             new { is_asset_import_worker = true, journal_accessed = false });
-
-        private static EditorOperationWriter CaptureWriter(string session)
-        {
-            var writer = new EditorOperationWriter { editor_session = session, editor_epoch = MCPProjectContext.Current.editor_epoch };
-            using (var process = System.Diagnostics.Process.GetCurrentProcess())
-            {
-                writer.process_id = process.Id;
-                try
-                {
-                    var start = new DateTimeOffset(process.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds();
-                    if (start > 0) writer.process_start_ms = start;
-                }
-                catch (Exception ex) when (ex is System.ComponentModel.Win32Exception || ex is InvalidOperationException ||
-                    ex is NotSupportedException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
-                { /* SessionState still identifies a continuous Editor session. */ }
-            }
-            return writer;
-        }
 
         private static void RecordJournalFailure(string stage, Exception error)
         {

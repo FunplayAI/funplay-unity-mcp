@@ -13,6 +13,7 @@ using Funplay.Editor.State;
 using Funplay.Editor.Threading;
 using Funplay.Editor.Tools;
 using Funplay.Editor.Tools.Builtins;
+using Funplay.Editor.Tools.Helpers;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using UnityEditor;
@@ -50,6 +51,120 @@ namespace Funplay.Editor.Tests
         }
         private static string Code(string counter, string value = "42") =>
             "public class OwnedExecution : IFunplayCommand { public void Execute(ExecutionContext ctx) { UnityEditor.SessionState.SetInt(\"" + counter + "\", UnityEditor.SessionState.GetInt(\"" + counter + "\", 0) + 1); ctx.ReturnValue = " + value + "; } }";
+
+        private static string WorkerTestMarker => Path.Combine(MCPProjectContext.Current.project_path,
+            "Temp", "FunplayExecutionJournalWorkerTest.txt");
+        private static int ProcessId
+        {
+            get { using (var process = System.Diagnostics.Process.GetCurrentProcess()) return process.Id; }
+        }
+
+        [InitializeOnLoadMethod]
+        private static void ObserveOwnedImportWorker()
+        {
+            if (!AssetDatabase.IsAssetImportWorkerProcess() || !File.Exists(WorkerTestMarker)) return;
+            string token;
+            try { token = File.ReadAllText(WorkerTestMarker); }
+            catch (FileNotFoundException) { return; }
+            if (!Guid.TryParseExact(token, "N", out _)) return;
+            // This runs after InitializeOnLoad. A worker witness does not open the journal
+            // itself; the main test compares the exact bytes before and after worker startup.
+            bool storeOpened = ExecutionJobService.Store != null;
+            var witness = new JObject { ["pid"] = ProcessId, ["store_opened"] = storeOpened,
+                ["available"] = ExecutionJobService.JournalAvailable };
+            if (!storeOpened)
+            {
+                var start = ExecutionJobService.StartAsync(new ExecutionOptions { Code = "return;", WaitSeconds = 0 }).GetAwaiter().GetResult();
+                var read = ExecutionJobService.Query(token, null, null, 0, 100, "summary", null, false, _ => true);
+                var recover = ExecutionJobService.Control("recover_journal", null, false, _ => true);
+                witness["start"] = ExecutionJson.Object(start)["code"];
+                witness["query"] = read["code"];
+                witness["recover"] = ExecutionJson.Object(recover)["code"];
+            }
+            string report = WorkerTestMarker + "." + token + "." + ProcessId + ".json";
+            if (File.Exists(report)) return;
+            File.WriteAllText(report + ".tmp", witness.ToString());
+            File.Move(report + ".tmp", report);
+        }
+
+        [UnityTest]
+        public IEnumerator NativeImportWorkerDoesNotRecoverAnActiveExecution()
+        {
+            if (!Environment.GetCommandLineArgs().Contains("-funplayOwnedImportWorkerTest"))
+                Assert.Ignore("This test starts a native worker in an explicitly owned disposable Editor. Pass -funplayOwnedImportWorkerTest.");
+            Assert.IsFalse(AssetDatabase.IsAssetImportWorkerProcess());
+            Assert.IsFalse(File.Exists(WorkerTestMarker), "Use a fresh, disposable test project.");
+            int desiredWorkers = AssetDatabase.DesiredWorkerCount;
+            string token = Guid.NewGuid().ToString("N"), key = "owned-worker-" + token;
+            var store = ExecutionJobService.Store;
+            string id = null;
+            string journalPath = Path.Combine(MCPProjectContext.Current.project_path, "Library", "FunplayMcp", "Executions", "journal.json");
+            string prefix = Path.GetFileName(WorkerTestMarker) + "." + token + ".";
+            string pattern = prefix + "*.json";
+            bool markerCreated = false;
+            try
+            {
+                AssetDatabase.DesiredWorkerCount = 0;
+                AssetDatabase.ForceToDesiredWorkerCount();
+                yield return null;
+
+                string hash = ExecutionJobStore.Hash(token);
+                Assert.IsNull(store.Admit(hash, key, "execute_code", 300, MCPProjectContext.Current, out var job, out _));
+                id = job.job_id; owned.Add(id);
+                // Hold a real durable receipt in executing while the native worker loads.
+                // No user snippet or scene mutation is required to exercise this race.
+                store.Update(id, record =>
+                {
+                    record.status = "running"; record.phase = "executing";
+                    record.execution_status = "running"; record.executed = null;
+                });
+                byte[] before = File.ReadAllBytes(journalPath);
+                File.WriteAllText(WorkerTestMarker, token);
+                markerCreated = true;
+                AssetDatabase.DesiredWorkerCount = 1;
+                AssetDatabase.ForceToDesiredWorkerCount();
+
+                double until = EditorApplication.timeSinceStartup + 35;
+                string witnessPath;
+                while ((witnessPath = Directory.EnumerateFiles(Path.GetDirectoryName(WorkerTestMarker), pattern).FirstOrDefault()) == null &&
+                    EditorApplication.timeSinceStartup < until)
+                    yield return null;
+                Assert.IsNotNull(witnessPath, "A real asset import worker did not report; no simulated process is accepted.");
+                var witness = JObject.Parse(File.ReadAllText(witnessPath));
+                Assert.AreNotEqual(ProcessId, (int)witness["pid"]);
+                Assert.IsFalse((bool)witness["store_opened"], witness.ToString());
+                Assert.IsFalse((bool)witness["available"]);
+                foreach (string route in new[] { "start", "query", "recover" })
+                    Assert.AreEqual("EXECUTION_IMPORT_WORKER", (string)witness[route], route);
+                CollectionAssert.AreEqual(before, File.ReadAllBytes(journalPath), "Starting a worker must leave the executing receipt byte-for-byte intact.");
+                Assert.AreEqual("executing", store.Find(id).phase);
+
+                var trace = new ScriptExecutionTrace { Id = id, Executed = true, Phase = "serializing" };
+                string payload = ToolResultSerializer.Serialize(ExecutionResultEnvelope.Wrap(Response.Success("owned worker check"), trace));
+                store.Complete(id, payload, trace);
+                var read = store.Read(id, null, diagnostics: true)["data"];
+                Assert.AreEqual("completed", (string)read["status"]);
+                Assert.AreEqual("sha256_verified", (string)read["result"]["integrity_status"]);
+                Assert.AreEqual(ProcessId, (int)read["journal_last_writer"]["process_id"]);
+                Assert.IsFalse((bool)read["journal_last_writer"]["is_asset_import_worker"]);
+                Assert.IsNull(store.Admit(hash, key, "execute_code", 300, MCPProjectContext.Current, out var duplicate, out bool existing));
+                Assert.IsTrue(existing);
+                Assert.AreEqual(id, duplicate.job_id);
+            }
+            finally
+            {
+                if (markerCreated) File.Delete(WorkerTestMarker);
+                foreach (string file in Directory.EnumerateFiles(Path.GetDirectoryName(WorkerTestMarker), prefix + "*"))
+                    File.Delete(file);
+                AssetDatabase.DesiredWorkerCount = desiredWorkers;
+                if (id != null && store.Error == null && store.Find(id)?.Terminal == false)
+                    store.Update(id, record =>
+                    {
+                        record.status = record.phase = "failed";
+                        record.executed = false; record.execution_status = "not_executed";
+                    });
+            }
+        }
 
         [UnityTest] public IEnumerator ReceiptsPrecedeExecutionAndRepeatedKeysDoNotReplayTheWrite()
         {

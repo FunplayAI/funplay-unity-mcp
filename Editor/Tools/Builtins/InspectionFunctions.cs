@@ -129,7 +129,7 @@ namespace Funplay.Editor.Tools.Builtins
                             result_max_bytes = ToolResultSerializer.MaxBytes, inline_max_bytes = State.ExecutionJobStore.InlineBytes,
                             page_max_bytes = State.ExecutionJobStore.PageBytes, snapshot_ttl_hours = 24, snapshot_quota_bytes = State.ExecutionJobStore.MaxStoredBytes,
                             max_receipts = State.ExecutionJobStore.MaxRecords, max_protected_keys = State.ExecutionJobStore.MaxKeys,
-                            journal_available = State.ExecutionJobService.Store.Error == null } : null,
+                            journal_available = State.ExecutionJobService.JournalAvailable } : null,
                     role = name == "execute_code" ? "fallback" : "structured"
                 }).ToArray(),
                 hint = "If implemented but unexposed, adjust MCP Server tool exposure deliberately; do not assume the plugin lacks the capability."

@@ -127,8 +127,8 @@ namespace Funplay.Editor.Tests
             Assert.AreEqual("EDITOR_RESTARTED", op.error_code);
             Assert.AreEqual(EditorOperationAction.None, fresh.Tick(state, 103));
         }
-        private static EditorOperationWriter Writer(int process, long? started, string session, string epoch) =>
-            new EditorOperationWriter { process_id = process, process_start_ms = started, editor_session = session, editor_epoch = epoch };
+        private static EditorJournalWriter Writer(int process, long? started, string session, string epoch) =>
+            new EditorJournalWriter { process_id = process, process_start_ms = started, editor_session = session, editor_epoch = epoch };
 
         [Test]
         public void SameProcessSurvivesReloadEvenIfTheSessionTokenChanged()

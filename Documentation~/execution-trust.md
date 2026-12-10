@@ -154,6 +154,23 @@ No raw exception message, private path, source code or unsanitized stack is retu
 named `serializing` can also contain a journal write; it does not by itself prove failure to
 serialize the business return value. Confirmed execution remains separate from delivery.
 
+Starting in v0.8.0, Unity Asset Import Workers cannot open or recover the execution journal,
+schedule execution, query receipts or register the execution lifecycle callbacks. An
+accidental worker-side call returns `EXECUTION_IMPORT_WORKER` without touching the journal.
+This matters even if the worker never receives an MCP request: merely constructing a store
+runs abandoned-job recovery against the same project Library.
+
+The schema-v1 journal can now contain an optional root `last_writer` stamp. It records the
+writer's PID, process start time (UTC Unix milliseconds, if available), Editor session and
+domain epoch. `get_task(kind=execution, include_diagnostics=true)` can report
+`journal_last_writer`, the last snapshot this store loaded or verified. On persistence
+failure, `journal_diagnostic.writer` identifies the attempted writer;
+`last_confirmed_writer` is the baseline and `observed_last_writer` is advisory metadata, if
+available, read after a detected file change. It is not proof of who made an external edit.
+A missing or unusable stamp does not invalidate otherwise valid old history. The byte
+checks and request-key protection still apply, and recovery never recreates a missing
+result or replays a command.
+
 Only the file operation can retry, never the command or Editor action. Exact Win32
 sharing/lock violations (32/33) and an existing-file replacement's
 `ERROR_UNABLE_TO_REMOVE_REPLACED` (1175, `0x80070497`) allow at most three total attempts

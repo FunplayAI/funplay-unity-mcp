@@ -37,12 +37,18 @@ namespace Funplay.Editor.State
         private static readonly Dictionary<string, ExecutionOptions> Pending = new Dictionary<string, ExecutionOptions>();
         internal static readonly ExecutionJobStore Store;
         internal static readonly AsyncLocal<Func<bool>> InvocationAccess = new AsyncLocal<Func<bool>>();
+        internal static bool JournalAvailable => Store != null && Store.Error == null;
         private static bool running;
         private static readonly int MainThread;
         static ExecutionJobService()
         {
+            // A worker loads Editor assemblies against the same Library while the main
+            // process can still be executing. Even opening the store runs recovery.
+            if (AssetDatabase.IsAssetImportWorkerProcess()) return;
             MainThread = Thread.CurrentThread.ManagedThreadId;
-            Store = new ExecutionJobStore(Path.Combine(MCPProjectContext.Current.project_path, "Library/FunplayMcp/Executions"));
+            var context = MCPProjectContext.Current;
+            Store = new ExecutionJobStore(Path.Combine(context.project_path, "Library/FunplayMcp/Executions"),
+                writer: EditorJournalWriter.Capture(context.instance_id, context.editor_epoch));
             EditorApplication.update += Tick;
             AssemblyReloadEvents.beforeAssemblyReload += Interrupt;
             EditorApplication.quitting += Interrupt;
@@ -52,9 +58,12 @@ namespace Funplay.Editor.State
             arguments.TryGetValue("kind", out var kind) && kind as string == "execution" ||
             arguments.TryGetValue("task_id", out var id) && (id as string)?.StartsWith("execution:", StringComparison.Ordinal) == true;
         private static long Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        private static object ImportWorkerUnavailable() => Response.Error("EXECUTION_IMPORT_WORKER",
+            new { executed = false, is_asset_import_worker = true, journal_accessed = false, journal_available = false });
 
         internal static async Task<object> StartAsync(ExecutionOptions options, CancellationToken cancellation = default)
         {
+            if (Store == null) return ImportWorkerUnavailable();
             if (string.IsNullOrWhiteSpace(options.Code)) return Response.Error("CODE_REQUIRED", new { executed = false });
             if (options.Code.Length > 256 * 1024) return Response.Error("EXECUTION_CODE_TOO_LARGE", new { executed = false });
             var invalid = TaskStatusService.ValidateWait(options.WaitSeconds); if (invalid != null) return invalid;
@@ -88,6 +97,7 @@ namespace Funplay.Editor.State
         internal static JObject Query(string id, string key, string after, int offset, int limit,
             string format, string path, bool diagnostics, Func<string, bool> allowed)
         {
+            if (Store == null) return ExecutionJson.Object(ImportWorkerUnavailable());
             if (id?.StartsWith("execution:", StringComparison.Ordinal) == true) id = id.Substring(10);
             string kind = "execution";
             var invalid = TaskStatusService.Resolve(ref id, ref kind, key);
@@ -107,6 +117,7 @@ namespace Funplay.Editor.State
 
         internal static object Control(string action, string id, bool confirmForget, Func<string, bool> allowed)
         {
+            if (Store == null) return ImportWorkerUnavailable();
             if (action == "recover_journal")
             {
                 if (id != null || confirmForget) return Response.Error("INVALID_EXECUTION_CONTROL_ARGUMENTS");

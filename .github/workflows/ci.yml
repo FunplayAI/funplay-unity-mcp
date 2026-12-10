@@ -25,6 +25,7 @@ jobs:
           python - <<'PY'
           import json
           import pathlib
+          import re
           import sys
 
           root = pathlib.Path(".")
@@ -39,6 +40,8 @@ jobs:
               for key in ("name", "version", "displayName", "unity"):
                   if key not in package or not package[key]:
                       errors.append(f"package.json is missing required key: {key}")
+              if not re.fullmatch(r"(0|[1-9][0-9]*)\.[0-9]\.[0-9](-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?", str(package.get("version", ""))):
+                  errors.append("Use single-digit minor and patch versions (0.8.9 -> 0.9.0).")
               if not package.get("dependencies", {}).get("com.unity.ugui"):
                   errors.append("package.json must declare com.unity.ugui for the UI tools")
 

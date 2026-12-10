@@ -38,6 +38,8 @@ namespace Funplay.Editor.State
         public int schema_version = 1;
         public List<ExecutionJobRecord> jobs = new List<ExecutionJobRecord>();
         public List<ExecutionKeyRecord> keys = new List<ExecutionKeyRecord>();
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public EditorJournalWriter last_writer;
     }
 
     // No Unity APIs: admission, journal snapshots and payload reads remain usable while the
@@ -50,6 +52,7 @@ namespace Funplay.Editor.State
         private readonly string root, journalPath;
         private readonly Func<long> now;
         private readonly Action<string, string> replaceFile;
+        private readonly EditorJournalWriter writer;
         private ExecutionJournal journal;
         private bool journalLoaded;
         private string persistedHash, attemptedHash, legacyText, failedLoadHash;
@@ -58,11 +61,13 @@ namespace Funplay.Editor.State
         internal string LegacyBackup => legacyBackup;
         internal string Error { get; private set; }
 
-        internal ExecutionJobStore(string root, Func<long> clock = null, Action<string, string> replace = null)
+        internal ExecutionJobStore(string root, Func<long> clock = null, Action<string, string> replace = null,
+            EditorJournalWriter writer = null)
         {
             this.root = Path.GetFullPath(root); journalPath = Path.Combine(this.root, "journal.json");
             now = clock ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             replaceFile = replace;
+            this.writer = writer;
             try
             {
                 Directory.CreateDirectory(this.root);
@@ -118,6 +123,8 @@ namespace Funplay.Editor.State
             if (token["schema_version"]?.Type != JTokenType.Integer || token.Value<int>("schema_version") != 1)
                 throw new InvalidDataException("Unsupported execution journal schema.");
             bool wrapped = NormalizeList(token, "jobs", "ExecutionJobRecord") | NormalizeList(token, "keys", "ExecutionKeyRecord");
+            var lastWriter = EditorJournalWriter.ReadOptional(token["last_writer"]);
+            token.Remove("last_writer");
             var value = token.ToObject<ExecutionJournal>(ExecutionJson.Serializer());
             if (value == null || value.schema_version != 1 || value.jobs == null || value.keys == null ||
                 value.jobs.Count > MaxRecords || value.keys.Count > MaxKeys ||
@@ -133,6 +140,7 @@ namespace Funplay.Editor.State
                 value.keys.Select(x => x.key_hash).Distinct().Count() != value.keys.Count)
                 throw new InvalidDataException("Invalid execution journal; nothing was replayed");
             ValidateKeyLinks(value.jobs.ToDictionary(x => x.job_id, StringComparer.OrdinalIgnoreCase), value.keys);
+            value.last_writer = lastWriter;
             legacy = wrapped ? text : null;
             return value;
         }
@@ -373,6 +381,7 @@ namespace Funplay.Editor.State
                 data["journal_format"] = legacyText == null ? "plain_v1" : "legacy_list_wrappers_v1";
                 if (LegacyBackup != null) data["legacy_journal_backup"] = LegacyBackup;
                 if (Error != null) data["journal_diagnostic"] = Diagnostic(diagnostics);
+                if (diagnostics && journal.last_writer != null) data["journal_last_writer"] = ExecutionJson.Object(journal.last_writer);
                 if (diagnostics && job.diagnostic != null) data["diagnostic"] = job.diagnostic.DeepClone();
                 JObject payload = null;
                 if (retained && !intactSize && format != "summary")
@@ -491,6 +500,7 @@ namespace Funplay.Editor.State
             try
             {
                 Persist(journal, persistedHash, legacyText, ref attemptedHash, ref legacyBackup);
+                journal.last_writer = writer;
                 persistedHash = attemptedHash; attemptedHash = null; legacyText = null;
             }
             catch (Exception ex) { RecordFailure("save_journal", ex); throw; }
@@ -499,7 +509,9 @@ namespace Funplay.Editor.State
         private void Persist(ExecutionJournal value, string expectedHash, string legacy, ref string writtenHash, ref string backupName)
         {
             ExecutionAtomicFile.Check(journalPath, expectedHash);
-            var text = ExecutionJson.Serialize(value);
+            // The stamp describes this snapshot's writer. Keep the in-memory confirmed
+            // writer unchanged until the new bytes have been verified on disk.
+            var text = ExecutionJson.Serialize(new ExecutionJournal { jobs = value.jobs, keys = value.keys, last_writer = writer });
             if (Encoding.UTF8.GetByteCount(text) > ExecutionAtomicFile.MaxJournalBytes)
                 throw ExecutionAtomicFile.InvalidData("FILE_SIZE_LIMIT", "Execution journal exceeds the storage limit.");
             if (legacy != null)
@@ -526,6 +538,31 @@ namespace Funplay.Editor.State
                 cause is UnauthorizedAccessException ? "JOURNAL_ACCESS_DENIED" : "JOURNAL_STORAGE_FAILED";
             var reason = ExecutionAtomicFile.IntegrityReason(cause);
             if (reason != null) JournalDiagnostic["integrity_reason"] = reason;
+            if (writer != null) JournalDiagnostic["writer"] = ExecutionJson.Object(writer);
+            if (journal.last_writer != null) JournalDiagnostic["last_confirmed_writer"] = ExecutionJson.Object(journal.last_writer);
+            var role = (string)JournalDiagnostic["file_role"];
+            if (reason == "FILE_CHANGED" && (role == null || role == "journal"))
+            {
+                var observed = ReadObservedWriter();
+                if (observed != null) JournalDiagnostic["observed_last_writer"] = ExecutionJson.Object(observed);
+            }
+        }
+
+        private EditorJournalWriter ReadObservedWriter()
+        {
+            try
+            {
+                var bytes = ExecutionAtomicFile.ReadIfPresent(journalPath);
+                if (bytes == null) return null;
+                var token = ExecutionJson.Parse(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\ufeff'));
+                return EditorJournalWriter.ReadOptional(token["last_writer"]);
+            }
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is JsonException ||
+                ex is DecoderFallbackException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
+            {
+                // Attribution is best effort, never a replacement for the original failure.
+                return null;
+            }
         }
         private JObject Diagnostic(bool full)
         {
@@ -641,6 +678,7 @@ namespace Funplay.Editor.State
                     string writtenHash = null, backup = LegacyBackup;
                     Persist(candidate, actual, candidateLegacy, ref writtenHash, ref backup);
                     ExecutionAtomicFile.Check(journalPath, writtenHash);
+                    candidate.last_writer = writer;
                     journal = candidate; persistedHash = writtenHash; journalLoaded = true;
                     attemptedHash = null; legacyText = null; failedLoadHash = null; legacyBackup = backup;
                     Error = null; JournalDiagnostic = null;

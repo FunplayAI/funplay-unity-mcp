@@ -17,7 +17,7 @@ namespace Funplay.Editor.State
         // was recorded. The original owner never changes when a later Editor interrupts it.
         public int? editor_process_id;
         public long? editor_process_start_ms;
-        public EditorOperationWriter last_writer;
+        public EditorJournalWriter last_writer;
         public bool journal_persisted = true;
         public List<string> compilation_errors = new List<string>();
         public List<EditorOperationEvent> history = new List<EditorOperationEvent>();
@@ -27,14 +27,6 @@ namespace Funplay.Editor.State
     internal sealed class EditorOperationEvent
     {
         public string timestamp, phase, message;
-    }
-
-    internal sealed class EditorOperationWriter
-    {
-        public int process_id;
-        public long? process_start_ms;
-        public string editor_session, editor_epoch;
-        public bool is_asset_import_worker;
     }
 
     internal sealed class EditorOperationSnapshot
@@ -53,7 +45,7 @@ namespace Funplay.Editor.State
     {
         internal readonly List<EditorOperation> Operations;
         private readonly string session;
-        private readonly EditorOperationWriter writer;
+        private readonly EditorJournalWriter writer;
         private readonly Action persist;
         internal EditorOperation Active => Operations.LastOrDefault(x => !x.Terminal);
 
@@ -69,7 +61,7 @@ namespace Funplay.Editor.State
             records.Select(x => x.operation_id).Distinct().Count() == records.Count && records.Count(x => !x.Terminal) <= 1;
 
         internal EditorOperationCoordinator(List<EditorOperation> operations, string session, Action persist, double now,
-            EditorOperationWriter writer = null)
+            EditorJournalWriter writer = null)
         {
             if (writer?.is_asset_import_worker == true)
                 throw new InvalidOperationException("Asset import workers do not own editor operations.");

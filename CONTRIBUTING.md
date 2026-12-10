@@ -38,6 +38,13 @@ Before submitting a PR, please verify the change in a Unity test project:
 4. If your change affects scene editing, run at least one write workflow such as `create_game_object`
 5. If your change affects scripts or recompilation, trigger a compile and confirm the server recovers correctly
 
+To exercise the execution-journal race with a real Asset Import Worker, filter the
+EditMode suite to `ExecutionJobIntegrationTests.NativeImportWorkerDoesNotRecoverAnActiveExecution`
+and launch Unity with `-funplayOwnedImportWorkerTest` in a disposable test project.
+The test starts a native worker while a fixture receipt is executing, then verifies
+that the main Editor can save and read back the result. It is opt-in because it
+temporarily changes the desired worker count.
+
 ## Repository Hygiene
 
 - Do not commit local files such as `.idea/`, `.DS_Store`, temporary exports, or scratch files
@@ -49,6 +56,15 @@ Before submitting a PR, please verify the change in a Unity test project:
 - Update `README.md` for user-visible behavior changes
 - Update `README_CN.md` when the English README changes materially
 - Update `CHANGELOG.md` for changes that affect users or contributors
+
+## Release numbering
+
+Starting with `v0.8.0`, routine releases advance the patch digit and carry at 9:
+`0.8.8 → 0.8.9 → 0.9.0`. If both lower digits are 9, carry to the major
+version (`0.9.9 → 1.0.0`). Run `scripts/release.sh --next-version` to calculate
+the next version from `package.json`. The release helper rejects new versions
+with multi-digit minor or patch values. Existing tags such as `v0.7.10` stay
+unchanged and remain installable.
 
 ## Submitting a PR
 

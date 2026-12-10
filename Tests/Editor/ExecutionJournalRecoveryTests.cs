@@ -38,6 +38,85 @@ namespace Funplay.Editor.Tests
             Assert.Throws<InvalidDataException>(() => store.Update(receipt.job_id, x => x.persist_ms = 15));
             Assert.AreEqual("FILE_CHANGED", (string)store.JournalDiagnostic["integrity_reason"]);
         }
+
+        private static EditorJournalWriter Writer(int pid) => new EditorJournalWriter
+        {
+            process_id = pid, process_start_ms = 1_796_823_000_000L + pid,
+            editor_session = new string('b', 32), editor_epoch = new string('c', 32)
+        };
+
+        [Test]
+        public void OldJournalIsReadUnchangedUntilNextVerifiedWriteStampsItsWriter()
+        {
+            var receipt = Complete(new ExecutionJobStore(root));
+            string original = File.ReadAllText(JournalPath);
+            Assert.IsNull(ExecutionJson.Parse(original)["last_writer"]);
+            var writer = Writer(123);
+            var store = new ExecutionJobStore(root, writer: writer);
+            Assert.AreEqual(original, File.ReadAllText(JournalPath));
+            Assert.IsNull(store.Read(receipt.job_id, null, diagnostics: true)["data"]["journal_last_writer"]);
+
+            store.Update(receipt.job_id, job => job.persist_ms = 2);
+            var saved = ExecutionJson.Parse(File.ReadAllText(JournalPath));
+            Assert.AreEqual(1, (int)saved["schema_version"]);
+            Assert.IsTrue(JToken.DeepEquals(ExecutionJson.Object(writer), saved["last_writer"]));
+            Assert.IsNull(store.Read(receipt.job_id, null)["data"]["journal_last_writer"]);
+            var loaded = new ExecutionJobStore(root, writer: Writer(456));
+            var read = loaded.Read(receipt.job_id, null, diagnostics: true)["data"];
+            Assert.IsTrue(JToken.DeepEquals(saved["last_writer"], read["journal_last_writer"]));
+            Assert.AreEqual("sha256_verified", (string)read["result"]["integrity_status"]);
+            Assert.AreEqual(2, (double)read["persist_ms"]);
+        }
+
+        [Test]
+        public void ChangedJournalReportsBothWritersButStillRequiresExplicitCompatibleRecovery()
+        {
+            var localWriter = Writer(123);
+            var store = new ExecutionJobStore(root, writer: localWriter);
+            var first = Complete(store);
+            var second = Complete(new ExecutionJobStore(root, writer: Writer(456)), "disk-only");
+            string external = File.ReadAllText(JournalPath);
+            Assert.AreEqual("EXECUTION_JOURNAL_UNAVAILABLE", (string)ExecutionJson.Object(store.Admit(
+                ExecutionJobStore.Hash("local"), "admission-once", "execute_code", 300, context, out _, out _))["code"]);
+            var diag = store.JournalDiagnostic;
+            Assert.AreEqual("FILE_CHANGED", (string)diag["integrity_reason"]);
+            Assert.AreEqual(123, (int)diag["writer"]["process_id"]);
+            Assert.AreEqual(localWriter.process_start_ms.Value, (long)diag["last_confirmed_writer"]["process_start_ms"]);
+            Assert.AreEqual(456, (int)diag["observed_last_writer"]["process_id"]);
+            Assert.AreEqual(external, File.ReadAllText(JournalPath), "Observing a writer cannot authorize an overwrite.");
+
+            var recovered = Recover(store);
+            Assert.IsTrue((bool)recovered["success"], recovered.ToString());
+            Assert.IsTrue((bool)recovered["data"]["adopted_external_journal"]);
+            Assert.AreEqual(0, (int)recovered["data"]["commands_replayed"]);
+            var saved = ExecutionJson.Parse(File.ReadAllText(JournalPath));
+            Assert.AreEqual(123, (int)saved["last_writer"]["process_id"]);
+            Assert.AreEqual(3, saved["keys"].Count());
+            Assert.AreEqual(first.job_id, store.Find(null, "write-once").job_id);
+            Assert.AreEqual(second.job_id, store.Find(null, "disk-only").job_id);
+            Assert.IsFalse(store.Find(null, "admission-once").executed.Value);
+        }
+
+        [Test]
+        public void AdvisoryWriterMetadataCannotExposeRawValuesOrInvalidateValidJobs()
+        {
+            var receipt = Complete(new ExecutionJobStore(root, writer: Writer(123)));
+            var changed = ExecutionJson.Parse(File.ReadAllText(JournalPath));
+            changed["last_writer"] = new JObject { ["process_id"] = 456, ["process_start_ms"] = "/PRIVATE/path",
+                ["editor_session"] = "/PRIVATE/session", ["editor_epoch"] = new JObject(), ["details"] = "/PRIVATE/details" };
+            string text = changed.ToString(Newtonsoft.Json.Formatting.None);
+            File.WriteAllText(JournalPath, text);
+            var loaded = new ExecutionJobStore(root, writer: Writer(789));
+            Assert.IsNull(loaded.Error);
+            var read = loaded.Read(receipt.job_id, null, diagnostics: true);
+            var hint = read["data"]["journal_last_writer"];
+            Assert.AreEqual(456, (int)hint["process_id"]);
+            Assert.AreEqual(JTokenType.Null, hint["process_start_ms"].Type);
+            StringAssert.DoesNotContain("PRIVATE", hint.ToString());
+            Assert.AreEqual(receipt.job_id, loaded.Find(null, "write-once").job_id);
+            Assert.AreEqual(text, File.ReadAllText(JournalPath));
+        }
+
         [TestCase(32)] [TestCase(33)] [TestCase(1175)]
         public void KnownReplacementErrorsRetryOnlyTheAtomicWriteAndKeepTheOriginalUntilCommit(int nativeCode)
         {

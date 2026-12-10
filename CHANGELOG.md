@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.8.0] - 2026-12-09
+
+### Fixed
+
+- Asset Import Workers no longer open or recover `Library/FunplayMcp/Executions/journal.json`, or subscribe to execution lifecycle events. This prevents the separate `execute_code` store from marking an active main-Editor task abandoned while it is trying to save a result. `prepare_editor` retains the equivalent worker exclusion introduced in v0.7.10.
+- New execution-journal writes identify their writer by PID, OS start time when available, session and domain. Writer diagnostics are advisory; guarded atomic writes still refuse `FILE_CHANGED`. Schema-v1 history, result hashes and request keys are retained, with no replay or reconstruction of missing results.
+
+### Release numbering
+
+- Routine releases now carry at 9: `0.8.9 → 0.9.0`, then `0.9.9 → 1.0.0`. Existing releases are unchanged. Use `scripts/release.sh --next-version` for the next routine version.
+
+### Validation
+
+- Real Asset Import Workers were started while an execution receipt was active. Neither worker opened the store, the journal bytes stayed unchanged, and the main Editor saved a result with verified SHA-256 and retained the original request key.
+- Full EditMode runs on macOS in Unity 2022.3.62f3c1 and Unity 6000.3.29f1 each passed 1,078 tests with zero failures and one optional ffmpeg-dependent skip.
+
 ## [0.7.10] - 2026-12-03
 
 ### Fixed
