@@ -4,6 +4,7 @@ using System.Linq;
 using System.ComponentModel;
 using Funplay.Editor.Tools.Helpers;
 using UnityEngine;
+using UnityEngine.UI;
 
 namespace Funplay.Editor.Tools.Builtins
 {
@@ -72,6 +73,8 @@ namespace Funplay.Editor.Tools.Builtins
                 if (camera != null && (camera.targetTexture != null || camera.targetDisplay != 0)) return Response.Error("CAMERA_NOT_ON_PRIMARY_GAME_VIEW");
                 var projected = world.Select(p => VisualCoordinates.WorldToRender(p, camera, geometry)).ToArray();
                 var image = projected.Select(p => VisualCoordinates.ToImage(p, geometry, "top_left")).ToArray();
+                var center = projected.Aggregate(Vector3.zero, (sum, p) => sum + p) / projected.Length;
+                var probe = rect != null && Application.isPlaying ? new UiPointProbe(geometry, center, inspected: go) : null;
                 return Response.Success("Object bounds from current transforms/layout.", new
                 {
                     object_id = ObjectIdHelper.GetSerializableId(go), path = ObjectsHelper.GetGameObjectPath(go), geometry,
@@ -80,7 +83,12 @@ namespace Funplay.Editor.Tools.Builtins
                     render_bounds = Bounds(projected.Select(p => (Vector2)p).ToArray()), image_bounds = Bounds(image),
                     render_corners = projected.Select(p => new { x = p.x, y = p.y, depth = p.z }).ToArray(),
                     image_corners = image.Select(p => new { x = p.x, y = p.y }).ToArray(),
-                    note = "No layout rebuild was forced. Verify laid-out runtime state; this does not test occlusion or clipping. Bounds crossing the camera plane are not reliable click targets."
+                    center_raycast = probe?.Evidence,
+                    center_mask_blockers = probe == null ? null : go.GetComponentsInParent<Behaviour>()
+                        .Where(c => (c is RectMask2D || c is Mask) && c.isActiveAndEnabled &&
+                            !((ICanvasRaycastFilter)c).IsRaycastLocationValid(center, camera))
+                        .Select(c => new { object_id = ObjectIdHelper.GetSerializableId(c.gameObject), mask = c.GetType().Name }).ToArray(),
+                    note = "No layout rebuild was forced. Play Mode UI center hit is a single point, not proof of full visibility. Check the receiver, masks and blockers; never click across a mapping error or camera plane."
                 });
             }
             catch (Exception ex) { return Response.Error("SCREEN_BOUNDS_FAILED", new { detail = ex.Message }); }

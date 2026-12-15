@@ -150,15 +150,78 @@ namespace Funplay.Editor.Tests
             string file = Path.Combine(root, first.job_id + ".result.json"); File.WriteAllText(file, "unclaimed operator data");
             Assert.AreEqual("EXECUTION_CLEANUP_PENDING", Code(store.Cleanup(first.job_id))); Assert.IsTrue(File.Exists(file));
         }
+        private void SeedKeys(int count, int? expanded = null)
+        {
+            var fixture = new ExecutionJournal { key_limit = expanded };
+            for (int i = 0; i < count; i++) fixture.keys.Add(new ExecutionKeyRecord { job_id = Guid.NewGuid().ToString("N"),
+                key_hash = ExecutionJobStore.Hash("key" + i), request_hash = ExecutionJobStore.Hash("same"), source_tool = "execute_code", instance_id = context.instance_id });
+            File.WriteAllText(Path.Combine(root, "journal.json"), ExecutionJson.Serialize(fixture));
+            store = new ExecutionJobStore(root, () => clock);
+        }
         [Test] public void ProtectedKeyCapacityFailsClosedWithoutForgettingEarlierExecutions()
         {
-            var fixture = new ExecutionJournal();
-            for (int i = 0; i < ExecutionJobStore.MaxKeys; i++) fixture.keys.Add(new ExecutionKeyRecord { job_id = Guid.NewGuid().ToString("N"),
-                key_hash = ExecutionJobStore.Hash("key" + i), request_hash = ExecutionJobStore.Hash("same"), source_tool = "execute_code", instance_id = context.instance_id });
-            File.WriteAllText(Path.Combine(root, "journal.json"), JsonConvert.SerializeObject(fixture));
-            store = new ExecutionJobStore(root, () => clock); Assert.IsNull(store.Error);
+            SeedKeys(ExecutionJobStore.DefaultKeyLimit); Assert.IsNull(store.Error);
             Assert.AreEqual("EXECUTION_KEY_CAPACITY", Code(store.Admit(ExecutionJobStore.Hash("new"), "fresh", "execute_code", 300, context, out _, out _)));
             Assert.AreEqual("EXECUTION_RECEIPT_EXPIRED", Code(store.Admit(ExecutionJobStore.Hash("same"), "key0", "execute_code", 300, context, out _, out _)));
+        }
+        [Test] public void ConfirmedExpansionPreservesReceiptsAndTombstonesAcrossRestart()
+        {
+            SeedKeys(4095);
+            Assert.AreEqual(1, (int)store.KeyCapacity["remaining"]);
+            Assert.AreEqual("EXECUTION_KEY_CAPACITY_LOW", (string)store.KeyCapacity["warning"]);
+            var old = Admit("last");
+            Assert.AreEqual("EXECUTION_STILL_RUNNING", store.ExpandKeyLimit(4096, true));
+            Complete(old);
+            Assert.AreEqual("EXECUTION_KEY_CAPACITY", (string)store.Read(old.job_id, null)["data"]["key_capacity"]["warning"]);
+            var path = Path.Combine(root, "journal.json");
+            string original = File.ReadAllText(path);
+            var denied = JObject.FromObject(store.Admit(ExecutionJobStore.Hash("same"), "first-extra", "execute_code", 300, context, out var none, out bool existing));
+            Assert.IsNull(none); Assert.IsFalse(existing);
+            Assert.IsFalse((bool)denied["data"]["executed"]); Assert.IsNull(denied["data"]["task_id"]);
+            Assert.AreEqual("CONFIRM_KEY_EXPANSION_REQUIRED", store.ExpandKeyLimit(4096, false));
+            Assert.AreEqual(original, File.ReadAllText(path));
+            Assert.IsNull(store.ExpandKeyLimit(4096, true));
+            Assert.AreEqual("INVALID_KEY_EXPANSION", store.ExpandKeyLimit(4096, true));
+            Assert.AreEqual(4096, (int)store.KeyCapacity["used"]);
+            Complete(Admit("first-extra"));
+            store = new ExecutionJobStore(root, () => clock);
+            Assert.IsNull(store.Error);
+            Assert.AreEqual(4097, (int)store.KeyCapacity["used"]);
+            Assert.AreEqual(16384, (int)store.KeyCapacity["limit"]);
+            Assert.AreEqual(old.job_id, Admit("last").job_id);
+            Assert.AreEqual("sha256_verified", (string)store.Read(null, "last")["data"]["result"]["integrity_status"]);
+            Assert.AreEqual("EXECUTION_RECEIPT_EXPIRED", Code(store.Admit(ExecutionJobStore.Hash("same"), "key0", "execute_code", 300, context, out _, out _)));
+            Assert.AreEqual("EXECUTION_REQUEST_KEY_CONFLICT", Code(store.Admit(ExecutionJobStore.Hash("different"), "key0", "execute_code", 300, context, out _, out _)));
+        }
+        [Test] public void ExpandedKeyCapacityIsBoundedAndRefusesNewKeysWithoutSideEffects()
+        {
+            SeedKeys(16383, 16384); Assert.IsNull(store.Error);
+            var last = Admit("last"); Complete(last);
+            store = new ExecutionJobStore(root, () => clock);
+            Assert.AreEqual(0, (int)store.KeyCapacity["remaining"]);
+            Assert.IsFalse((bool)store.KeyCapacity["expansion_available"]);
+            Assert.AreEqual("EXECUTION_KEY_CAPACITY", Code(store.Admit(ExecutionJobStore.Hash("new"), "beyond", "execute_code", 300, context, out var none, out _)));
+            Assert.IsNull(none); Assert.AreEqual(last.job_id, Admit("last").job_id);
+        }
+        [TestCase(4097, null)]
+        [TestCase(16385, 16384)]
+        [TestCase(10, 1000000)]
+        public void InvalidCapacityDoesNotSilentlyAuthorizeMoreKeys(int count, int? expanded)
+        {
+            SeedKeys(count, expanded);
+            Assert.IsNotNull(store.Error);
+            Assert.AreEqual("EXECUTION_JOURNAL_UNAVAILABLE", store.ExpandKeyLimit(4096, true));
+        }
+        [Test] public void ExpansionNeverOverwritesAConcurrentChange()
+        {
+            var job = Admit("preserved"); Complete(job);
+            string path = Path.Combine(root, "journal.json");
+            var changed = File.ReadAllText(path) + " ";
+            File.WriteAllText(path, changed);
+            Assert.AreEqual("EXECUTION_JOURNAL_UNAVAILABLE", store.ExpandKeyLimit(4096, true));
+            Assert.AreEqual(changed, File.ReadAllText(path));
+            Assert.AreEqual(4096, (int)store.KeyCapacity["limit"]);
+            Assert.AreEqual(job.job_id, store.Find(null, "preserved").job_id);
         }
         [Test] public void CorruptJournalFailsClosedWithoutStartingNewWork()
         {

@@ -4,7 +4,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.ComponentModel;
-using System.Reflection;
 using Funplay.Editor.Tools.Helpers;
 using UnityEditor;
 using UnityEngine;
@@ -74,10 +73,11 @@ namespace Funplay.Editor.Tools.Builtins
             if (float.IsNaN(delta_x) || float.IsNaN(delta_y) || float.IsInfinity(delta_x) || float.IsInfinity(delta_y) ||
                 Mathf.Abs(delta_x) > 1000 || Mathf.Abs(delta_y) > 1000) return Response.Error("INVALID_SCROLL_DELTA");
             if (!VisualCoordinates.TryResolve(x, y, coordinate_space, origin, capture_id, out var point, out var geometry, out var error)) return Response.Error(error);
-            var events = EventSystem.current; if (events == null) return Response.Error("NO_EVENT_SYSTEM");
-            var data = new PointerEventData(events) { position = point, scrollDelta = new Vector2(delta_x, delta_y) };
-            var hits = new List<RaycastResult>(); events.RaycastAll(data, hits);
-            var target = hits.Count > 0 ? ExecuteEvents.GetEventHandler<IScrollHandler>(hits[0].gameObject) : null;
+            var probe = new UiPointProbe(geometry, point, scroll: new Vector2(delta_x, delta_y));
+            if (probe.Error != null) return Response.Error(probe.Error, new { dispatched = false, probe = probe.Evidence, geometry });
+            var data = probe.Pointer;
+            var hits = probe.Hits;
+            var target = probe.Top != null ? ExecuteEvents.GetEventHandler<IScrollHandler>(probe.Top) : null;
             if (target == null) return Response.Error("NO_SCROLL_HANDLER", new { geometry, top_hit = hits.Count > 0 ? ObjectsHelper.GetGameObjectPath(hits[0].gameObject) : null });
             VideoRecordingFunctions.RecordMarker("scroll", "UI wheel delta " + data.scrollDelta.ToString(), point, geometry: geometry);
             ExecuteEvents.Execute(target, data, ExecuteEvents.scrollHandler);
@@ -86,7 +86,7 @@ namespace Funplay.Editor.Tools.Builtins
                 point = new { x = point.x, y = point.y }, delta_x, delta_y, geometry });
         }
 
-        [Description("Simulate a mouse click at a screen position in Play Mode. Coordinates are in screen pixels with 0,0 at the bottom-left. Works without the Input System by dispatching UI and physics events. Returns a structured result reporting whether a target was actually hit, by which strategy, and the object that was clicked (or null when nothing was hit).")]
+        [Description("Click in Play Mode. UI routes use the current top raycast only; inconsistent Screen/render/overlay mapping blocks dispatch. direct_button invokes only the verified Button.onClick; neither dispatch nor callback proves application acceptance.")]
         public static object SimulateMouseClick(
             [ToolParam("X coordinate (pixels by default)")] float x,
             [ToolParam("Y coordinate (pixels by default)")] float y,
@@ -95,9 +95,10 @@ namespace Funplay.Editor.Tools.Builtins
             [ToolParam("bottom_left (legacy default) or top_left", Required = false)] string origin = "bottom_left",
             [ToolParam("Screenshot capture ID; required for image_pixels. Rejects changed geometry/mode or captures older than 30 seconds.", Required = false)] string capture_id = null,
             [ToolParam("auto (UI then physics), ui_eventsystem, direct_button, physics, new_input_system or legacy_polling. Explicit routes never silently fall back.", Required = false)] string input_route = "auto",
-            [ToolParam("Allow auto route's direct-button/physics fallbacks; explicit routes remain strict", Required = false)] bool allow_fallback = true,
+            [ToolParam("Allow auto physics fallback only on a verified empty UI raycast", Required = false)] bool allow_fallback = true,
             [ToolParam("Actual PlayerLoop hold frames for new_input_system, 2..30", Required = false)] int hold_frames = 2,
-            [ToolParam("Optional active verification scope to own the input job", Required = false)] string verification_id = null)
+            [ToolParam("Optional active verification scope to own the input job", Required = false)] string verification_id = null,
+            [ToolParam("Exact expected click receiver GameObject ID from raycast_at_point. UI routes only; mismatch blocks all dispatch.", Required = false)] string target_id = null)
         {
             if (!EditorApplication.isPlaying)
                 return Response.Error("PLAY_MODE_REQUIRED", new { message = "SimulateMouseClick only works in Play Mode." });
@@ -127,15 +128,36 @@ namespace Funplay.Editor.Tools.Builtins
                 var viewportMessage = "Normalized full-render coordinates; camera rect is applied by physics dispatch.";
 
                 var attempts = new List<ClickOutcome>();
+                if (target_id != null && (input_route == "physics" || input_route == "new_input_system"))
+                    return Response.Error("TARGET_ID_REQUIRES_UI_ROUTE", new { dispatched = false });
                 if (input_route == "new_input_system")
                     return State.TaskStatusService.Attach("input", State.InputFrameJob.Start(uiPosition, inputButton.ToString().ToLowerInvariant(), geometry, hold_frames, verification_id));
-                VideoRecordingFunctions.RecordMarker("click", button + " click dispatched", uiPosition, geometry: geometry);
-                var uiOutcome = input_route == "physics" ? ClickOutcome.Miss("ui-eventsystem", "not requested") :
-                    input_route == "direct_button" ? PerformDirectButtonFallback(uiPosition, inputButton, attempts) : PerformUiClick(
-                    Mathf.RoundToInt(uiPosition.x),
-                    Mathf.RoundToInt(uiPosition.y),
-                    inputButton,
-                    attempts, input_route == "auto" && allow_fallback);
+                UiPointProbe probe = null;
+                var uiOutcome = ClickOutcome.Miss("ui-eventsystem", "not requested");
+                if (input_route != "physics")
+                {
+                    Canvas.ForceUpdateCanvases();
+                    probe = new UiPointProbe(geometry, uiPosition, inputButton);
+                    var error = probe.CheckReceiver(target_id, input_route == "direct_button", out var direct);
+                    if (error != null) return Response.Error(error, new {
+                        input_route, target_id, dispatched = false, hit = false, geometry, probe = probe.Evidence,
+                        pointer_click_dispatched = false, button_callback_invoked = false, application_accepted = (bool?)null });
+                    if (direct != null)
+                    {
+                        var target = CreateTargetSnapshot(direct.gameObject);
+                        direct.onClick.Invoke();
+                        uiOutcome = new ClickOutcome { Strategy = "ui-direct-button", Hit = true, Target = target,
+                            Detail = "Invoked top Button.onClick only; no pointer event dispatched." };
+                        attempts.Add(uiOutcome);
+                    }
+                    else if (probe.Top != null)
+                        uiOutcome = DispatchUiClick(probe.Top, probe.Hits[0], probe.Pointer, attempts);
+                    else
+                    {
+                        uiOutcome = ClickOutcome.Miss("ui-eventsystem", "no UI element at position");
+                        attempts.Add(uiOutcome);
+                    }
+                }
                 ClickOutcome winner = uiOutcome.Hit ? uiOutcome : null;
 
                 // Match normal input precedence: UI gets first refusal. A raycast blocker
@@ -148,6 +170,7 @@ namespace Funplay.Editor.Tools.Builtins
                 }
 
                 var hit = winner != null;
+                if (hit) VideoRecordingFunctions.RecordMarker("click", button + " click via " + winner.Strategy, uiPosition, geometry: geometry);
 
                 var attempted = new List<object>();
                 foreach (var attempt in attempts)
@@ -176,7 +199,10 @@ namespace Funplay.Editor.Tools.Builtins
                 var data = new
                 {
                     hit,
-                    input_route, dispatched = hit, natural_legacy_input = false, application_accepted = (bool?)null,
+                    input_route, target_id, dispatched = hit, natural_legacy_input = false, application_accepted = (bool?)null,
+                    pointer_click_dispatched = winner?.Strategy == "ui-eventsystem",
+                    button_callback_invoked = winner?.Strategy == "ui-direct-button" ? true : (bool?)null,
+                    probe = probe?.Evidence,
                     geometry,
                     strategy = hit ? winner.Strategy : null,
                     target = BuildTargetPayload(hit ? winner.Target : null),
@@ -252,57 +278,6 @@ namespace Funplay.Editor.Tools.Builtins
             }
         }
 
-        private static Vector2 ResolveUiClickPosition(float x, float y, out string message)
-        {
-            message = null;
-
-            if (!TryGetGameViewRenderSize(out var renderSize))
-                return new Vector2(x, y);
-
-            if (renderSize.x <= 0f || renderSize.y <= 0f)
-                return new Vector2(x, y);
-
-            var uiX = Mathf.Clamp(x, 0f, renderSize.x);
-            var uiY = Mathf.Clamp(y, 0f, renderSize.y);
-            message = $"  UI mapping: input ({x:F1}, {y:F1}) in render {renderSize.x:F0}x{renderSize.y:F0} -> ({uiX:F1}, {uiY:F1})";
-            return new Vector2(uiX, uiY);
-        }
-
-        private static Vector2 ResolveViewportClickPosition(float x, float y, out string message)
-        {
-            message = null;
-
-            if (!TryGetGameViewRenderSize(out var renderSize) || renderSize.x <= 0f || renderSize.y <= 0f)
-                return new Vector2(0.5f, 0.5f);
-
-            var viewport = new Vector2(
-                Mathf.Clamp01(x / Mathf.Max(1f, renderSize.x)),
-                Mathf.Clamp01(y / Mathf.Max(1f, renderSize.y)));
-            message = $"  Physics mapping: input ({x:F1}, {y:F1}) in render {renderSize.x:F0}x{renderSize.y:F0} -> viewport ({viewport.x:F3}, {viewport.y:F3})";
-            return viewport;
-        }
-
-        private static ClickOutcome PerformUiClick(int x, int y, PointerEventData.InputButton inputButton, List<ClickOutcome> attempts, bool fallback = true)
-        {
-            Canvas.ForceUpdateCanvases();
-
-            var eventSystem = EventSystem.current ?? UnityEngine.Object.FindFirstObjectByType<EventSystem>();
-            if (eventSystem == null)
-            {
-                attempts.Add(ClickOutcome.Miss("ui-eventsystem", "no EventSystem found"));
-                return fallback ? PerformDirectButtonFallback(new Vector2(x, y), inputButton, attempts) : ClickOutcome.Miss("ui-eventsystem", "no EventSystem; strict route stopped");
-            }
-
-            var pointerData = CreatePointerData(eventSystem, new Vector2(x, y), inputButton);
-            if (!TryGetTopUiTarget(eventSystem, pointerData, out var target, out var raycast))
-            {
-                attempts.Add(ClickOutcome.Miss("ui-eventsystem", "no UI element at position"));
-                return fallback ? PerformDirectButtonFallback(new Vector2(x, y), inputButton, attempts) : ClickOutcome.Miss("ui-eventsystem", "no target; strict route stopped");
-            }
-
-            return DispatchUiClick(target, raycast, pointerData, attempts);
-        }
-
         internal static ClickOutcome DispatchUiClick(
             GameObject target,
             RaycastResult raycast,
@@ -359,50 +334,6 @@ namespace Funplay.Editor.Tools.Builtins
             };
             attempts.Add(outcome);
             return outcome;
-        }
-
-        private static ClickOutcome PerformDirectButtonFallback(
-            Vector2 position,
-            PointerEventData.InputButton inputButton,
-            List<ClickOutcome> attempts)
-        {
-            if (inputButton != PointerEventData.InputButton.Left)
-            {
-                var unsupported = ClickOutcome.Miss(
-                    "ui-direct-button",
-                    "direct Button fallback only invokes left clicks");
-                attempts.Add(unsupported);
-                return unsupported;
-            }
-
-            foreach (var button in UnityEngine.Object.FindObjectsByType<Button>(FindObjectsInactive.Include, FindObjectsSortMode.None))
-            {
-                if (button == null || !button.isActiveAndEnabled)
-                    continue;
-
-                var rectTransform = button.GetComponent<RectTransform>();
-                if (rectTransform == null)
-                    continue;
-
-                if (!RectTransformUtility.RectangleContainsScreenPoint(rectTransform, position, null))
-                    continue;
-
-                var target = CreateTargetSnapshot(button.gameObject);
-                button.onClick?.Invoke();
-                var outcome = new ClickOutcome
-                {
-                    Strategy = "ui-direct-button",
-                    Hit = true,
-                    Target = target,
-                    Detail = $"invoked onClick on '{target.Name}'"
-                };
-                attempts.Add(outcome);
-                return outcome;
-            }
-
-            var miss = ClickOutcome.Miss("ui-direct-button", "no active Button contains the point");
-            attempts.Add(miss);
-            return miss;
         }
 
         private static ClickOutcome PerformPhysicsClick(Vector2 viewportPosition, List<ClickOutcome> attempts)
@@ -470,74 +401,6 @@ namespace Funplay.Editor.Tools.Builtins
                     instanceId = target.InstanceId,
                     path = target.Path
                 };
-        }
-
-        private static PointerEventData CreatePointerData(EventSystem eventSystem, Vector2 position, PointerEventData.InputButton inputButton)
-        {
-            return new PointerEventData(eventSystem)
-            {
-                position = position,
-                pressPosition = position,
-                button = inputButton
-            };
-        }
-
-        private static bool TryGetTopUiTarget(
-            EventSystem eventSystem,
-            PointerEventData pointerData,
-            out GameObject target,
-            out RaycastResult raycast)
-        {
-            var raycastResults = new List<RaycastResult>();
-            eventSystem.RaycastAll(pointerData, raycastResults);
-
-            if (raycastResults.Count == 0)
-            {
-                target = null;
-                raycast = default;
-                return false;
-            }
-
-            raycast = raycastResults[0];
-            target = raycast.gameObject;
-            return target != null;
-        }
-
-        private static bool TryGetGameViewRenderSize(out Vector2 size)
-        {
-            size = default;
-
-            try
-            {
-                var playModeViewType = Type.GetType("UnityEditor.PlayModeView,UnityEditor");
-                var getMainPlayModeView = playModeViewType?.GetMethod(
-                    "GetMainPlayModeView",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-                var playModeView = getMainPlayModeView?.Invoke(null, null);
-                if (playModeView == null)
-                    return false;
-
-                var targetRenderSizeProperty = playModeView.GetType().GetProperty(
-                    "targetRenderSize",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                var targetSizeProperty = playModeView.GetType().GetProperty(
-                    "targetSize",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-
-                var value = targetRenderSizeProperty?.GetValue(playModeView, null)
-                           ?? targetSizeProperty?.GetValue(playModeView, null);
-
-                if (value is Vector2 vector2)
-                {
-                    size = vector2;
-                    return size.x > 0f && size.y > 0f;
-                }
-            }
-            catch
-            {
-            }
-
-            return false;
         }
 
         private static bool TryParseButton(string button, out PointerEventData.InputButton inputButton)

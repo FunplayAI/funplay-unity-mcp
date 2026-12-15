@@ -200,8 +200,8 @@ namespace Funplay.Editor.Tests
             foreach (var file in Current(platform).Files)
             {
                 File.WriteAllText(file.Path, File.ReadAllText(file.Path)
-                    .Replace("unity-mcp-workflow@1.0.8", "unity-mcp-workflow@1.0.7")
-                    .Replace("unity-ui-composition@1.0.10", "unity-ui-composition@1.0.9"));
+                    .Replace("unity-mcp-workflow@1.1.0", "unity-mcp-workflow@1.0.11")
+                    .Replace("unity-ui-composition@1.1.0", "unity-ui-composition@1.0.12"));
                 foreach (var relative in ProjectSkillReferences.GetForSkill(file.SkillId).Keys)
                     File.Delete(Path.Combine(Path.GetDirectoryName(file.Path), relative));
             }

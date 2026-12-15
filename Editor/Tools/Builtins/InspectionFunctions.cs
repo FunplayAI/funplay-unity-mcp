@@ -110,6 +110,7 @@ namespace Funplay.Editor.Tools.Builtins
             var settings = RootScopeServices.Services?.GetService(typeof(ISettingsController)) as ISettingsController;
             var profile = MCPToolExportPolicy.Parse(settings?.MCPToolExportProfile);
             var names = ToolRegistry.MethodCache.Keys.Concat(ToolRegistry.ManualTools.Keys).Distinct().OrderBy(x => x).Where(x => string.IsNullOrEmpty(query) || x.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0);
+            var keyCapacity = State.ExecutionJobService.Store?.KeyCapacity;
             return Response.Success("Tool implementation and exposure are separate capabilities.", new
             {
                 profile = MCPToolExportPolicy.ToSettingValue(profile),
@@ -128,7 +129,8 @@ namespace Funplay.Editor.Tools.Builtins
                             cancellation = "before_user_code_only", timeout = "cooperative_preparation_budget_not_forced_execution_stop",
                             result_max_bytes = ToolResultSerializer.MaxBytes, inline_max_bytes = State.ExecutionJobStore.InlineBytes,
                             page_max_bytes = State.ExecutionJobStore.PageBytes, snapshot_ttl_hours = 24, snapshot_quota_bytes = State.ExecutionJobStore.MaxStoredBytes,
-                            max_receipts = State.ExecutionJobStore.MaxRecords, max_protected_keys = State.ExecutionJobStore.MaxKeys,
+                            max_receipts = State.ExecutionJobStore.MaxRecords, max_protected_keys = (int?)keyCapacity?["limit"],
+                            key_capacity = keyCapacity,
                             journal_available = State.ExecutionJobService.JournalAvailable } : null,
                     role = name == "execute_code" ? "fallback" : "structured"
                 }).ToArray(),

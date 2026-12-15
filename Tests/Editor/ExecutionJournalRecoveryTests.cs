@@ -435,7 +435,7 @@ namespace Funplay.Editor.Tests
             var store = new ExecutionJobStore(root);
             var shared = Complete(store);
             var disk = new ExecutionJournal();
-            for (int i = 0; i < ExecutionJobStore.MaxKeys; ++i)
+            for (int i = 0; i < ExecutionJobStore.DefaultKeyLimit; ++i)
                 disk.keys.Add(new ExecutionKeyRecord { key_hash = ExecutionJobStore.Hash("external " + i),
                     request_hash = shared.request_hash, job_id = Guid.NewGuid().ToString("N"),
                     instance_id = context.instance_id, source_tool = "execute_code" });

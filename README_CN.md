@@ -76,7 +76,7 @@ openupm add com.gamebooom.unity.mcp
     }
   ],
   "dependencies": {
-    "com.gamebooom.unity.mcp": "0.8.0"
+    "com.gamebooom.unity.mcp": "0.8.1"
   }
 }
 ```
@@ -95,9 +95,9 @@ openupm add com.gamebooom.unity.mcp
 
 默认传输仍然是进程内 Direct HTTP。如果你需要在 Unity 脚本重编译或进入 Play Mode 触发域重载时尽量保持 MCP 客户端连接，可以在 MCP Server 窗口启用 **Experimental Broker Mode**。它会用 Unity 自带 Mono 启动一个很小的本地 broker，客户端仍然连接同一个 `127.0.0.1` 端口，不需要改 MCP 配置。
 
-如果你想编辑 `core` 或 `full` 各自暴露哪些工具，可以打开 **Funplay → Tool Exposure**。
+在 **MCP Server → Tool Exposure** 里直接展开切换 `core` / `full`（空格打开，Esc 取消）。要分别编辑两份工具列表，请打开 **Funplay → Tool Exposure**。
 
-如果需要调整 `execute_code` 安全默认值或插件 debug 日志，可以打开 **Funplay → MCP Settings**。
+**Funplay → MCP Settings** 提供 `execute_code` 安全设置、调试日志和 **Execution Keys**。请求键使用率达到 90% 时，回执会提示剩余容量。本地管理员可确认将上限从 4096 单向扩至 16384，保留原有请求键的防重放保护。
 
 ### 3. 配置 AI 客户端
 
@@ -115,7 +115,9 @@ v0.7.0 保留这两个内置 skills，参考 [Unity 官方插件 0.1.8-beta](htt
 
 v0.7.1 为两个内置技能补充执行可信度指引，包括工程身份、实际帧推进、严格输入路径、验证环境清理和 Unity 原生阻塞弹窗的有限处理。连接与 Skills 问题统一显示在原有蓝色卡片中，右侧只有一个 **Reconfigure MCP + Skills** 操作；只解决其中一项不会掩盖另一项。详见[执行可信度与迁移](Documentation~/execution-trust.md)。
 
-内置 UI Skill v1.0.12 新增按需加载的“设计图到页面预制体”说明：映射独立资源、控件和状态，制作可复用的已保存页面，并在统一比例下逐区域比较真实 Unity 截图。沿用现有预制体结构、工程基准、TMP 习惯和安全区策略；图片生成不是前提，不明确的设计细节应主动澄清。不增加 MCP 工具。
+内置 UI Skill v1.1.0 包含按需加载的“设计图到页面预制体”说明：映射独立资源、控件和状态，制作可复用的已保存页面，并在统一比例下逐区域比较真实 Unity 截图。沿用现有预制体结构、工程基准、TMP 习惯和安全区策略；图片生成不是前提，不明确的设计细节应主动澄清。不增加 MCP 工具。
+
+点击重叠控件前，先用 `raycast_at_point` 核实接收者，再把它的 `object_id` 作为 `target_id` 传给 `simulate_mouse_click`。遇到 `UI_COORDINATE_MISMATCH` 应停止，不能猜测缩放比例。验证会话连续抽帧超过 8 次也能正常清理，旧会话的恢复条件见[输入验证与历史抽帧恢复](Documentation~/execution-trust.md)。
 
 如果需要手动配置，把 `<project>` 替换为工程条目名、`<port>` 替换为工程端口、`<project-id>` 替换为完整绑定地址中的工程 ID；请从目标工程的 MCP Server 窗口复制，不要使用其他编辑器的地址：
 
@@ -352,7 +354,7 @@ url = "http://127.0.0.1:<port>/mcp/project/<project-id>/"
 - 这是一个 **仅限 Editor** 的包，不会向最终构建产物添加运行时代码。
 - MCP Server 端口对**新工程**按工程派生（20000-29999 区间）；从旧版本升级的工程会保留原端口并记为 pin，手填的端口同样是 pin。MCP Server 窗口会显示端口来源与当前实际地址。客户端配置里的条目名按**工程目录名**命名（例如 `funplay-love-town`，只保留 ASCII 字母数字），多个工程不再互相覆盖同一个 `funplay` 条目。两个工程目录名相同时会解析出同一个条目名，此时后配置的那个会**自动追加工程哈希**，既不会覆盖对方，也不需要用户去开任何开关。
 - 本地 MCP Server 配置保存在 `UserSettings/FunplayMcpSettings.json`。
-- v0.8.0 默认 `core` 精选 40 个工具，覆盖结构化检查与修改、UI 巡检和创建、可恢复的编译准备、统一任务查询、视觉证据、输入和日志。短任务可一次返回结果，`get_task` 支持有限等待、状态变化后返回和退避提示；`execute_code` 保留为项目特定逻辑的兜底，并支持持久化任务回执与结果分页。`full` 保留全部 185 个工具，包括原有状态、编译与 Play 接口，以及配置、预览管理和专项诊断。已有自定义暴露列表不会被覆盖，可用 `get_tool_capabilities` 区分“已实现”和“已暴露”。升级后若 Project Skills 提示有更新，可在窗口内更新已安装的内置技能。
+- v0.8.1 默认 `core` 精选 40 个工具，覆盖结构化检查与修改、UI 巡检和创建、可恢复的编译准备、统一任务查询、视觉证据、输入和日志。短任务可一次返回结果，`get_task` 支持有限等待、状态变化后返回和退避提示；`execute_code` 保留为项目特定逻辑的兜底，并支持持久化任务回执与结果分页。`full` 保留全部 185 个工具，包括原有状态、编译与 Play 接口，以及配置、预览管理和专项诊断。已有自定义暴露列表不会被覆盖，可用 `get_tool_capabilities` 区分“已实现”和“已暴露”。升级后若 Project Skills 提示有更新，可在窗口内更新已安装的内置技能。
 - `execute_code` safety checks 和更严格的文件系统 guard 现在可在 **Funplay > MCP Settings** 设置默认值，默认开启；它会阻止明显破坏性片段、宽泛的 `System.IO` 写入、原始文件流、绝对路径、用户/系统目录路径和 `../` 穿越路径，但它不是完整沙箱。客户端仍可在单次调用中用可选 `safety_checks` 参数显式覆盖。
 - 插件 debug 日志默认关闭，也可在 **Funplay > MCP Settings** 中开启；Warning 和 Error 始终会输出到 Unity Console。
 - 所有已暴露的 MCP 工具都会直接执行，不再提供额外的 approval 开关。
@@ -475,7 +477,7 @@ Prompt 名称和参数名必须匹配 `[a-z][a-z0-9_-]{0,63}`。`prompts/get` �
 
 ## 内置工具
 
-v0.8.0 提供 **185 个工具函数**，覆盖 43 个模块，默认暴露其中 40 个高频工具。
+v0.8.1 提供 **185 个工具函数**，覆盖 43 个模块，默认暴露其中 40 个高频工具。
 
 项目特定的 `execute_code` 会先记录任务再执行。每次逻辑操作使用唯一 `request_key`，丢失响应时通过 `get_task(kind=execution)` 找回；序列化失败或网络超时不代表写入被回滚。大型 JSON 结果通过带 SHA256 的条目/文本分页读取，不应靠重复执行恢复数据。升级后请同步更新内置 Project Skills。
 

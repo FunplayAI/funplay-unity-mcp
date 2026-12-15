@@ -38,6 +38,10 @@ namespace Funplay.Editor.State
         public int schema_version = 1;
         public List<ExecutionJobRecord> jobs = new List<ExecutionJobRecord>();
         public List<ExecutionKeyRecord> keys = new List<ExecutionKeyRecord>();
+        // Missing in v1 journals until a local operator explicitly expands this project.
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public int? key_limit;
+        [JsonIgnore] internal int KeyLimit => key_limit ?? ExecutionJobStore.DefaultKeyLimit;
         [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
         public EditorJournalWriter last_writer;
     }
@@ -46,7 +50,8 @@ namespace Funplay.Editor.State
     // Editor thread is executing a synchronous API. Only the runner invokes Unity/user code.
     internal sealed class ExecutionJobStore
     {
-        internal const int MaxRecords = 128, MaxKeys = 4096, InlineBytes = 16 * 1024, PageBytes = 16 * 1024;
+        internal const int MaxRecords = 128, InlineBytes = 16 * 1024, PageBytes = 16 * 1024;
+        internal const int DefaultKeyLimit = 4096, ExpandedKeyLimit = 16384;
         internal const long MaxStoredBytes = 32L * 1024 * 1024, RetentionMs = 24L * 60 * 60 * 1000;
         private readonly object gate = new object();
         private readonly string root, journalPath;
@@ -123,11 +128,15 @@ namespace Funplay.Editor.State
             if (token["schema_version"]?.Type != JTokenType.Integer || token.Value<int>("schema_version") != 1)
                 throw new InvalidDataException("Unsupported execution journal schema.");
             bool wrapped = NormalizeList(token, "jobs", "ExecutionJobRecord") | NormalizeList(token, "keys", "ExecutionKeyRecord");
+            if (token["key_limit"] != null && (token["key_limit"].Type != JTokenType.Integer ||
+                token.Value<int>("key_limit") != ExpandedKeyLimit))
+                throw new InvalidDataException("Unsupported protected key limit.");
             var lastWriter = EditorJournalWriter.ReadOptional(token["last_writer"]);
             token.Remove("last_writer");
             var value = token.ToObject<ExecutionJournal>(ExecutionJson.Serializer());
             if (value == null || value.schema_version != 1 || value.jobs == null || value.keys == null ||
-                value.jobs.Count > MaxRecords || value.keys.Count > MaxKeys ||
+                value.jobs.Count > MaxRecords || value.keys.Count > value.KeyLimit ||
+                value.key_limit != (int?)token["key_limit"] ||
                 value.jobs.Any(x => x == null || !Id(x.job_id) || x.context == null || !Digest(x.context.project_id) ||
                     string.IsNullOrWhiteSpace(x.context.instance_id) || !Digest(x.request_hash) || x.key_hash != null && !Digest(x.key_hash) ||
                     !new[] { "queued", "running", "completed", "failed", "cancelled", "interrupted", "outcome_unknown" }.Contains(x.status) ||
@@ -172,20 +181,73 @@ namespace Funplay.Editor.State
 
         private static ExecutionJobRecord Copy(ExecutionJobRecord record) => record == null ? null :
             ExecutionJson.Copy(record);
+        private ExecutionKeyRecord FindKey(string key)
+        {
+            // Hash once per lookup, not once per retained tombstone.
+            string hash = Hash(key);
+            return journal.keys.FirstOrDefault(x => x.key_hash == hash);
+        }
         internal ExecutionJobRecord Find(string id, string key = null)
         {
             lock (gate)
             {
-                if (id == null && key != null)
-                { var entry = journal.keys.FirstOrDefault(x => x.key_hash == Hash(key)); id = entry?.job_id; }
+                if (id == null && key != null) id = FindKey(key)?.job_id;
                 return Copy(journal.jobs.FirstOrDefault(x => x.job_id == id));
             }
         }
         internal string ActiveId { get { lock (gate) return journal.jobs.FirstOrDefault(x => !x.Terminal)?.job_id; } }
+        internal JObject KeyCapacity
+        {
+            get
+            {
+                lock (gate)
+                {
+                    if (!journalLoaded) return null;
+                    int used = journal.keys.Count, limit = journal.KeyLimit;
+                    var capacity = new JObject { ["used"] = used, ["limit"] = limit, ["remaining"] = limit - used,
+                        ["expansion_available"] = limit < ExpandedKeyLimit && Error == null };
+                    if (used * 10 >= limit * 9)
+                    {
+                        capacity["warning"] = used == limit ? "EXECUTION_KEY_CAPACITY" : "EXECUTION_KEY_CAPACITY_LOW";
+                        capacity["hint"] = limit < ExpandedKeyLimit
+                            ? "Ask the project operator to review Funplay > MCP Settings > Execution Keys. Expansion retains all protected keys."
+                            : "Maximum expansion reached. Preserve history and ask the operator to review. Never automatically forget or bypass keys.";
+                    }
+                    return capacity;
+                }
+            }
+        }
+
+        // Invoked only by the local settings UI. The expected limit is the one the
+        // operator saw before confirming; stale confirmations cannot expand again.
+        internal string ExpandKeyLimit(int expectedLimit, bool confirmed)
+        {
+            lock (gate)
+            {
+                if (!confirmed) return "CONFIRM_KEY_EXPANSION_REQUIRED";
+                if (Error != null) return "EXECUTION_JOURNAL_UNAVAILABLE";
+                if (expectedLimit != journal.KeyLimit || expectedLimit != DefaultKeyLimit) return "INVALID_KEY_EXPANSION";
+                if (journal.jobs.Any(x => !x.Terminal)) return "EXECUTION_STILL_RUNNING";
+                var candidate = new ExecutionJournal { jobs = journal.jobs, keys = journal.keys, key_limit = ExpandedKeyLimit };
+                try
+                {
+                    Persist(candidate, persistedHash, legacyText, ref attemptedHash, ref legacyBackup);
+                    ExecutionAtomicFile.Check(journalPath, attemptedHash);
+                    candidate.last_writer = writer;
+                    journal = candidate; persistedHash = attemptedHash; attemptedHash = null; legacyText = null;
+                    return null;
+                }
+                catch (Exception ex)
+                {
+                    RecordFailure("expand_key_limit", ex);
+                    return "EXECUTION_JOURNAL_UNAVAILABLE";
+                }
+            }
+        }
         internal string Owner(string id, string key = null)
         {
-            lock (gate) return Find(id, key)?.source_tool ?? journal.keys.FirstOrDefault(x =>
-                key != null ? x.key_hash == Hash(key) : x.job_id == id)?.source_tool;
+            lock (gate) return Find(id, key)?.source_tool ?? (key != null ? FindKey(key) :
+                journal.keys.FirstOrDefault(x => x.job_id == id))?.source_tool;
         }
 
         internal object Admit(string requestHash, string key, string sourceTool, int timeout, ProjectExecutionContext context,
@@ -211,7 +273,8 @@ namespace Funplay.Editor.State
                     return null;
                 }
                 if (journal.jobs.Any(x => !x.Terminal)) return Response.Error("EXECUTION_JOB_ACTIVE", new { task_id = "execution:" + ActiveId, executed = false });
-                if (key != null && journal.keys.Count >= MaxKeys) return Response.Error("EXECUTION_KEY_CAPACITY", new { executed = false, limit = MaxKeys });
+                if (key != null && journal.keys.Count >= journal.KeyLimit)
+                    return Response.Error("EXECUTION_KEY_CAPACITY", new { executed = false, limit = journal.KeyLimit, key_capacity = KeyCapacity });
                 try
                 {
                     Maintain();
@@ -361,7 +424,7 @@ namespace Funplay.Editor.State
                 if (job == null)
                 {
                     if (Error != null) return Unavailable(null, diagnostics: diagnostics);
-                    bool expired = key != null && journal.keys.Any(x => x.key_hash == Hash(key));
+                    bool expired = key != null && FindKey(key) != null;
                     return ExecutionJson.Object(Response.Error(expired ? "EXECUTION_RECEIPT_EXPIRED" : "EXECUTION_NOT_FOUND", new { retry_safe = false }));
                 }
                 if (format != "summary" && format != "items" && format != "text") return ExecutionJson.Object(Response.Error("INVALID_RESULT_FORMAT"));
@@ -378,6 +441,7 @@ namespace Funplay.Editor.State
                     ["storage"] = "project_library", ["integrity_status"] = retained && !intactSize ? "missing_or_changed" : available ? "hash_not_checked_this_read" : "unavailable",
                     ["raw_result_recoverable"] = job.serialization_status != "failed" && available };
                 data["journal_available"] = Error == null;
+                if (diagnostics || journal.keys.Count * 10 >= journal.KeyLimit * 9) data["key_capacity"] = KeyCapacity;
                 data["journal_format"] = legacyText == null ? "plain_v1" : "legacy_list_wrappers_v1";
                 if (LegacyBackup != null) data["legacy_journal_backup"] = LegacyBackup;
                 if (Error != null) data["journal_diagnostic"] = Diagnostic(diagnostics);
@@ -511,7 +575,7 @@ namespace Funplay.Editor.State
             ExecutionAtomicFile.Check(journalPath, expectedHash);
             // The stamp describes this snapshot's writer. Keep the in-memory confirmed
             // writer unchanged until the new bytes have been verified on disk.
-            var text = ExecutionJson.Serialize(new ExecutionJournal { jobs = value.jobs, keys = value.keys, last_writer = writer });
+            var text = ExecutionJson.Serialize(new ExecutionJournal { jobs = value.jobs, keys = value.keys, key_limit = value.key_limit, last_writer = writer });
             if (Encoding.UTF8.GetByteCount(text) > ExecutionAtomicFile.MaxJournalBytes)
                 throw ExecutionAtomicFile.InvalidData("FILE_SIZE_LIMIT", "Execution journal exceeds the storage limit.");
             if (legacy != null)
@@ -586,7 +650,7 @@ namespace Funplay.Editor.State
                     saved.source_tool != local.source_tool || saved.instance_id != local.instance_id)
                     throw ExecutionAtomicFile.InvalidData("KEY_BINDING_CONFLICT", "Execution key histories disagree.");
             }
-            if (keys.Count > MaxKeys)
+            if (keys.Count > Math.Max(journal.KeyLimit, disk.KeyLimit))
                 throw ExecutionAtomicFile.InvalidData("PROTECTED_KEY_CAPACITY", "Merged history cannot fit without dropping protected keys.");
 
             var jobs = disk.jobs.ToDictionary(x => x.job_id, StringComparer.OrdinalIgnoreCase);
@@ -596,7 +660,8 @@ namespace Funplay.Editor.State
                 else jobs[local.job_id] = ReconcileJob(local, saved);
             }
             ValidateKeyLinks(jobs, keys.Values);
-            var merged = new ExecutionJournal { keys = keys.Values.ToList(), jobs = jobs.Values.ToList() };
+            var merged = new ExecutionJournal { keys = keys.Values.ToList(), jobs = jobs.Values.ToList(),
+                key_limit = journal.key_limit ?? disk.key_limit };
             MarkAbandonedJobs(merged); // Local jobs are all terminal; only disk records can change here.
             pruned = Math.Max(0, merged.jobs.Count - MaxRecords);
             if (pruned != 0)

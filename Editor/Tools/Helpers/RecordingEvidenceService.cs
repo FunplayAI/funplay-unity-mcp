@@ -25,6 +25,7 @@ namespace Funplay.Editor.Tools.Helpers
     [Serializable] internal sealed class RecordingFramesJob
     {
         public string job_id, recording_id, status = "queued", error, started_at;
+        public string verification_id;
         public string backend, source_sha256, decoder_path, decoder_sha256, decoder_version;
         public double[] timestamps;
         public List<RecordingFrame> frames = new List<RecordingFrame>();
@@ -100,10 +101,19 @@ namespace Funplay.Editor.Tools.Helpers
                 if (!useExternal && nextFrame == null || useExternal && !allowExternal) return Response.Error("VIDEO_DECODER_UNAVAILABLE", new {
                     availability = DecoderAvailability(), hint = "Use an already-installed ffmpeg only with allow_external_decoder=true, or review the original clip. No dependency is installed automatically." });
                 if (useExternal) external = new InstalledVideoDecoder(decoderPath);
-                active = new RecordingFramesJob { job_id = Guid.NewGuid().ToString("N"), recording_id = recordingId, timestamps = times, started_at = DateTime.UtcNow.ToString("O"),
+                active = new RecordingFramesJob { job_id = Guid.NewGuid().ToString("N"), recording_id = recordingId, verification_id = verificationId, timestamps = times, started_at = DateTime.UtcNow.ToString("O"),
                     backend = useExternal ? "ffmpeg" : "unity", source_sha256 = SerializedReferenceTransaction.HashFile(recording.path),
                     decoder_path = external?.Executable, decoder_sha256 = external?.ExecutableHash };
-                source = recording; jobs.Add(active); while (jobs.Count > 8) jobs.RemoveAt(0);
+                source = recording; jobs.Add(active);
+                // The read cache is not an ownership ledger. Record proof of settlement
+                // before evicting a scoped job; never evict an unresolved decoder.
+                while (jobs.Count > 8)
+                {
+                    int index = jobs.FindIndex(job => job != active && IsSettled(job.status));
+                    if (index < 0) break;
+                    State.VerificationScope.RememberExtraction(jobs[index]);
+                    jobs.RemoveAt(index);
+                }
                 nextRequest = 0; lastTimestamp = -1; deadline = EditorApplication.timeSinceStartup + 120;
                 Save(); EditorApplication.update += Tick;
                 State.VerificationScope.Enroll(verificationId, "recording_frames", active.job_id);
@@ -115,6 +125,51 @@ namespace Funplay.Editor.Tools.Helpers
                 return Response.Error("INVALID_FRAME_EXTRACTION", new { detail = ex.GetBaseException().Message });
             }
         }
+        internal static bool IsSettled(string status) => status == "completed" || status == "cancelled" ||
+            status == "failed" || status == "interrupted" || status == "cleaned";
+
+        internal static bool VerifyEvictedFrames(JObject receipt)
+        {
+            var id = (string)receipt["job_id"];
+            if (!Guid.TryParseExact(id, "N", out _) || active != null || Find(id) != null ||
+                (string)receipt["status"] != "completed" || receipt["complete"]?.Type != JTokenType.Boolean ||
+                !(bool)receipt["complete"] || !(receipt["frames"] is JArray frames) ||
+                frames.Count < 1 || frames.Count > 16 || !(receipt["timestamps"] is JArray times) || times.Count != frames.Count)
+                return false;
+            // Never follow paths provided by a client. Only inspect this job's
+            // fixed, private PNGs, and never remove them or re-open the decoder.
+            var job = new RecordingFramesJob { job_id = id };
+            var dir = new DirectoryInfo(Path.GetDirectoryName(FramePath(job, 0)));
+            for (var part = dir; part != null && part.Name != "Library"; part = part.Parent)
+                if (!part.Exists || (part.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+            if (dir.GetFiles("*.png").Length != frames.Count) return false;
+            for (int i = 0; i < frames.Count; ++i)
+            {
+                var file = new FileInfo(FramePath(job, i));
+                if ((int?)frames[i]["index"] != i || !file.Exists || file.Length < 1 || file.Length > 32 * 1024 * 1024 ||
+                    (file.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                    (string)frames[i]["sha256"] != SerializedReferenceTransaction.HashFile(file.FullName)) return false;
+            }
+            return true;
+        }
+
+        internal static object CancelOwned(string id, string owner, bool legacy, string settledStatus)
+        {
+            var job = Find(id);
+            if (job == null)
+            {
+                if (active?.job_id == id || !IsSettled(settledStatus))
+                    return Response.Error("FRAME_JOB_NOT_FOUND", new { job_id = id });
+                return Response.Success("Previously settled extraction.", new { status = settledStatus });
+            }
+            if (job.verification_id != owner && !(legacy && job.verification_id == null))
+                return Response.Error("FRAME_JOB_OWNER_MISMATCH", new { job_id = id });
+            if (job == active) Finish("cancelled", null);
+            if (job == active || !IsSettled(job.status))
+                return Response.Error("FRAME_JOB_NOT_SETTLED", new { job_id = id, job.status });
+            return Response.Success("Extraction settled.", new { job.status });
+        }
+
         internal static object Control(string id, string action)
         {
             var job = Find(id); if (job == null) return Response.Error("FRAME_JOB_NOT_FOUND");

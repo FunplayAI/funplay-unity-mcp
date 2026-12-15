@@ -242,19 +242,13 @@ namespace Funplay.Editor.Tools.Builtins
                 });
             }
 
-            // Screen.width/height on the editor main thread report the focused editor
-            // window, not the game render resolution the UI canvases are laid out in.
-            // Resolve the real Game View target size (same reflection the screenshot
-            // tools use) so normalized coordinates and the top_left flip match what
-            // GraphicRaycaster actually raycasts against.
+            // Preserve the raw hit chain for diagnostics even when the point isn't
+            // safe to dispatch. Never reinterpret a miss as a hit at a scaled point.
             if (!VisualCoordinates.TryResolve(x, y, coordinate_space ?? (normalized ? "normalized" : "render_pixels"), origin, capture_id,
                 out var point, out var geometry, out var coordinateError)) return ToolResultFormatter.Error(coordinateError);
-            var screenWidth = geometry.render_width; var screenHeight = geometry.render_height;
             var px = point.x; var py = point.y;
-
-            var pointerData = new PointerEventData(eventSystem) { position = new Vector2(px, py) };
-            var results = new List<RaycastResult>();
-            eventSystem.RaycastAll(pointerData, results);
+            var probe = new UiPointProbe(geometry, point);
+            var results = probe.Hits;
 
             max_results = Mathf.Clamp(max_results, 1, 100);
             var hits = new List<object>(Mathf.Min(results.Count, max_results));
@@ -268,6 +262,7 @@ namespace Funplay.Editor.Tools.Builtins
                 var clickHandlerGo = ExecuteEvents.GetEventHandler<IPointerClickHandler>(go);
                 hits.Add(new
                 {
+                    object_id = ObjectIdHelper.GetSerializableId(go),
                     path = ObjectsHelper.GetGameObjectPath(go),
                     raycast_component = graphic != null ? graphic.GetType().Name : DescribeNonGraphicRaycastReceiver(go),
                     raycast_target = graphic != null ? (bool?)graphic.raycastTarget : null,
@@ -298,14 +293,15 @@ namespace Funplay.Editor.Tools.Builtins
             }
 
             return JsonConvert.SerializeObject(Response.Success(
-                results.Count == 0
+                probe.Error != null ? "Raw raycast only; unsafe for input: " + probe.Error : results.Count == 0
                     ? "No raycast hits at this point."
                     : $"Raycast hit {results.Count} element(s); showing {hits.Count}.",
                 new
                 {
                     screen_position = new { x = px, y = py },
                     geometry,
-                    screen_size = new { width = screenWidth, height = screenHeight },
+                    screen_size = new { width = probe.ScreenWidth, height = probe.ScreenHeight },
+                    probe = probe.Evidence, mapping_valid = probe.Error == null,
                     hit_count = results.Count,
                     click_receiver = clickReceiver,
                     swallowed_by = swallowedBy,
@@ -337,6 +333,7 @@ namespace Funplay.Editor.Tools.Builtins
             var selectable = handlerGo.GetComponent<Selectable>();
             return new
             {
+                object_id = ObjectIdHelper.GetSerializableId(handlerGo),
                 path = ObjectsHelper.GetGameObjectPath(handlerGo),
                 components = handlerComponents,
                 interactable = selectable != null ? (bool?)selectable.IsInteractable() : null

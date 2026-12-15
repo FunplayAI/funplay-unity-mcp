@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.8.1] - 2026-12-14
+
+### Fixes and improvements
+
+- Replaced the native Core/Full popup in both Tool Exposure entry points with an inline selector. Opening or cancelling does not change the active profile or custom tool lists.
+- Unified UI hit diagnostics and dispatch. Guard clicks with the expected `target_id`, inspect the same-frame Screen/render/Canvas probe, and distinguish EventSystem dispatch from explicit direct callbacks. Unsafe mappings stop before fallback.
+- Scoped extraction jobs retain settlement evidence beyond the eight-job detail cache. Legacy pending scopes can explicitly verify previously completed frame receipts and retry cleanup without replaying jobs or deleting recordings.
+- Protected execution keys warn at 90% capacity. A local operator can expand 4096 to 16384 through MCP Settings while preserving history and retry protection. Updated both built-in skills to 1.1.0.
+
+### Validation
+
+- Full EditMode runs in Unity 2022.3.62f3c1 and Unity 6000.3.29f1 each passed 1,091 tests with zero failures and one optional ffmpeg-dependent skip.
+- Checked Core → Full → Core in the Editor (40 → 185 → 40 tools), custom tool selection, and frame receipt recovery. The inline selector avoids the native popup path; the original crash cause remains unconfirmed.
+
+### Community
+
+- Pull requests: None.
+- GitHub issues closed: None.
+- Thanks to the users who reported the four workflow problems and supplied reproduction details.
+
 ## [0.8.0] - 2026-12-09
 
 ### Fixed

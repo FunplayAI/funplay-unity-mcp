@@ -21,6 +21,8 @@ namespace Funplay.Editor.State
         public bool background_owned, background_before, background_assigned, cleanup_pending;
         public List<string> warnings = new List<string>();
         public List<string> recording_ids = new List<string>(), extraction_ids = new List<string>(), input_ids = new List<string>();
+        public bool tracks_extraction_owners;
+        public Dictionary<string, string> settled_extractions = new Dictionary<string, string>();
         public ProjectExecutionContext context;
         public PlayerClockSample first_frame, last_frame;
     }
@@ -41,6 +43,7 @@ namespace Funplay.Editor.State
                 lease.warnings = lease.warnings ?? new List<string>();
                 lease.input_ids = lease.input_ids ?? new List<string>(); lease.recording_ids = lease.recording_ids ?? new List<string>();
                 lease.extraction_ids = lease.extraction_ids ?? new List<string>();
+                lease.settled_extractions = lease.settled_extractions ?? new Dictionary<string, string>();
             }
             EditorApplication.update += Tick;
             AssemblyReloadEvents.beforeAssemblyReload += () => CloseActive("interrupted", "domain_reload");
@@ -70,7 +73,7 @@ namespace Funplay.Editor.State
             var scene = SceneManager.GetActiveScene();
             if (string.IsNullOrEmpty(scene.path)) return Response.Error("AUTHORED_SCENE_REQUIRED");
             var lease = new VerificationLease { job_id = Guid.NewGuid().ToString("N"), scene = SceneSignature(),
-                request_key = requestKey, timeout_seconds = timeout, requested_background = background,
+                request_key = requestKey, timeout_seconds = timeout, requested_background = background, tracks_extraction_owners = true,
                 instance_id = MCPProjectContext.Current.instance_id, context = MCPProjectContext.Current,
                 deadline = PlayerLoopWitness.Wall + timeout, background_owned = background,
                 background_before = Application.runInBackground, background_assigned = true, first_frame = PlayerLoopWitness.Latest };
@@ -88,6 +91,28 @@ namespace Funplay.Editor.State
             (kind == "recording" ? lease.recording_ids : kind == "recording_frames" ? lease.extraction_ids : lease.input_ids).Add(resource);
             Save();
         }
+        private static bool OwnsExtraction(VerificationLease lease, string id) =>
+            Guid.TryParseExact(id, "N", out _) && lease.extraction_ids.Contains(id) &&
+            !leases.Any(other => other != lease && other.extraction_ids.Contains(id));
+
+        internal static void RememberExtraction(RecordingFramesJob job)
+        {
+            if (!RecordingEvidenceService.IsSettled(job.status)) return;
+            var lease = job.verification_id != null ? Find(job.verification_id) :
+                leases.FirstOrDefault(l => !l.tracks_extraction_owners && l.extraction_ids.Contains(job.job_id));
+            if (lease == null || lease.status != "running" && !lease.cleanup_pending ||
+                lease.instance_id != MCPProjectContext.Current.instance_id || !OwnsExtraction(lease, job.job_id)) return;
+            lease.settled_extractions[job.job_id] = job.status;
+            Save();
+        }
+
+        private static object CloseExtraction(VerificationLease lease, string id)
+        {
+            if (!OwnsExtraction(lease, id)) return Response.Error("FRAME_JOB_OWNER_MISMATCH", new { job_id = id });
+            lease.settled_extractions.TryGetValue(id, out var settled);
+            return RecordingEvidenceService.CancelOwned(id, lease.job_id, !lease.tracks_extraction_owners, settled);
+        }
+
         internal static object Read(string id, string requestKey = null)
         {
             var lease = id == null && requestKey != null ? leases.FirstOrDefault(x => x.request_key == requestKey) : Find(id);
@@ -97,6 +122,7 @@ namespace Funplay.Editor.State
                 lease.request_key, lease.timeout_seconds,
                 lease.context, lease.scene, scene_unchanged = lease.scene == SceneSignature(),
                 lease.background_owned, lease.recording_ids, lease.extraction_ids, lease.input_ids,
+                settled_extractions = lease.settled_extractions,
                 lease.first_frame, last_frame = lease.status == "running" ? PlayerLoopWitness.Latest : lease.last_frame,
                 player = PlayerLoopWitness.Snapshot(), application_accepted = (bool?)null,
                 limits = "Owns enrolled jobs and the optional temporary background flag only; scenes, user dirty state, business data and network effects are not reverted."
@@ -106,6 +132,31 @@ namespace Funplay.Editor.State
         {
             var lease = Find(id); if (lease == null) return Response.Error("VERIFICATION_SCOPE_NOT_FOUND");
             Close(lease, "completed", null); return Read(id);
+        }
+        // Pre-owner leases can have evicted a completed job without retaining a
+        // tombstone. Require independent, verifiable evidence, not just a cache miss.
+        internal static object RecoverFrames(string id, string completedReceipt)
+        {
+            var lease = Find(id);
+            if (lease == null || !lease.cleanup_pending || lease.tracks_extraction_owners ||
+                lease.instance_id != MCPProjectContext.Current.instance_id)
+                return Response.Error("LEGACY_FRAME_RECOVERY_NOT_APPLICABLE");
+            if (string.IsNullOrEmpty(completedReceipt) || completedReceipt.Length > 256 * 1024)
+                return Response.Error("COMPLETED_FRAME_RECEIPT_REQUIRED");
+            try
+            {
+                var receipt = ExecutionJson.Parse(completedReceipt);
+                var jobId = (string)receipt["job_id"];
+                var owner = (string)receipt["verification_id"];
+                if (!OwnsExtraction(lease, jobId) || owner != null && owner != lease.job_id)
+                    return Response.Error("FRAME_JOB_OWNER_MISMATCH");
+                if (!RecordingEvidenceService.VerifyEvictedFrames(receipt))
+                    return Response.Error("FRAME_COMPLETION_UNVERIFIED");
+                lease.settled_extractions[jobId] = "completed";
+                Save();
+                return Read(id); // Deliberately leave cleanup to a separate end.
+            }
+            catch (Exception) { return Response.Error("FRAME_COMPLETION_UNVERIFIED"); }
         }
         internal static bool ShouldRestore(bool before, bool assigned, bool actual) => actual == assigned && before != actual;
         private static void CloseActive(string status, string error)
@@ -120,7 +171,7 @@ namespace Funplay.Editor.State
             else
             {
                 foreach (var id in lease.input_ids) Try(() => InputFrameJob.Cancel(id), failures);
-                foreach (var id in lease.extraction_ids) Try(() => RecordingEvidenceService.Control(id, "cancel"), failures);
+                foreach (var id in lease.extraction_ids) Try(() => CloseExtraction(lease, id), failures);
                 foreach (var id in lease.recording_ids) Try(() => VideoRecordingFunctions.RecordGameView("stop", recording_id: id), failures);
                 if (lease.background_owned)
                 {

@@ -1,8 +1,10 @@
 // Copyright (C) Funplay. Licensed under MIT.
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Funplay.Editor.State;
 using Funplay.Editor.Tools.Builtins;
 using Funplay.Editor.Tools.Helpers;
 using Newtonsoft.Json.Linq;
@@ -102,7 +104,7 @@ namespace Funplay.Editor.Tests
             var method = type?.GetMethod("GetNextFrame", new[] { typeof(Texture2D), typeof(MediaTime).MakeByRefType() });
             Assert.AreEqual(method != null, RecordingEvidenceService.NativeDecoderAvailable);
         }
-        private IEnumerator DecodeFrames(bool external)
+        private void EncodeClip(bool external)
         {
             if (external && InstalledVideoDecoder.Resolve() == null) Assert.Ignore("Already-installed ffmpeg required; tests never install it.");
             if (!external && !RecordingEvidenceService.NativeDecoderAvailable) Assert.Ignore("Native decoder unavailable; explicit unsupported-path test covers this Editor.");
@@ -126,7 +128,11 @@ namespace Funplay.Editor.Tests
                 }
             }
             finally { UnityEngine.Object.DestroyImmediate(frame); }
-            recording.bytes = new FileInfo(recording.path).Length; SaveReceipt(); Start("[0,0.1,0.8]", external);
+            recording.bytes = new FileInfo(recording.path).Length; SaveReceipt();
+        }
+        private IEnumerator DecodeFrames(bool external)
+        {
+            EncodeClip(external); Start("[0,0.1,0.8]", external);
             var timeout = EditorApplication.timeSinceStartup + 30;
             while (RecordingEvidenceService.Find(jobId).status == "queued" || RecordingEvidenceService.Find(jobId).status == "decoding")
             {
@@ -157,6 +163,90 @@ namespace Funplay.Editor.Tests
             var paths = job.frames.Select(x => x.path).ToArray();
             RecordingEvidenceService.Control(jobId, "cleanup");
             Assert.IsTrue(paths.All(x => !File.Exists(x))); Assert.IsTrue(File.Exists(recording.path));
+        }
+        [UnityTest]
+        public IEnumerator ScopedNativeExtractionsSurviveEvictionAndLegacyRecoveryRequiresProof()
+        {
+            if (!Environment.GetCommandLineArgs().Contains("-funplayOwnedTestSession"))
+                Assert.Ignore("Requires an owned test project.");
+            UnityEditor.SceneManagement.EditorSceneManager.OpenScene("Assets/Scenes/SampleScene.unity");
+            yield return new EnterPlayMode();
+            EncodeClip(false);
+            var original = SerializedReferenceTransaction.HashFile(recording.path);
+            var outputs = new List<string>();
+            try
+            {
+                foreach (var (count, legacy) in new[] { (8, false), (9, false), (16, false), (9, true) })
+                {
+                    var start = JObject.FromObject(VerificationScope.Start(90, true));
+                    Assert.IsTrue((bool)start["success"], start.ToString());
+                    var id = (string)start["data"]["job_id"];
+                    var lease = VerificationScope.Find(id);
+                    JObject first = null;
+                    try
+                    {
+                        for (int n = 0; n < count; ++n)
+                        {
+                            var queued = JObject.FromObject(RecordingEvidenceService.Start(recording.recording_id, "[0,0.1,0.2,0.8]", "unity", verificationId: id));
+                            Assert.IsTrue((bool)queued["success"], queued.ToString());
+                            jobId = (string)queued["data"]["job_id"];
+                            var job = RecordingEvidenceService.Find(jobId);
+                            double deadline = EditorApplication.timeSinceStartup + 15;
+                            while (!RecordingEvidenceService.IsSettled(job.status))
+                            { Assert.Less(EditorApplication.timeSinceStartup, deadline); yield return null; }
+                            Assert.IsTrue(job.complete, job.error);
+                            Assert.AreEqual(4, job.frames.Count);
+                            foreach (var frame in job.frames)
+                            {
+                                Assert.AreEqual(frame.sha256, SerializedReferenceTransaction.HashFile(frame.path));
+                                outputs.Add(frame.path);
+                            }
+                            if (n == 0) first = JObject.FromObject(job);
+                        }
+                        Assert.AreEqual(count - 8, lease.settled_extractions.Count);
+                        Assert.AreEqual("FRAME_JOB_OWNER_MISMATCH", (string)JObject.FromObject(
+                            RecordingEvidenceService.CancelOwned(jobId, "another-scope", false, null))["code"]);
+                        if (legacy)
+                        {
+                            // Simulate a pre-upgrade lease whose first receipt fell out of the eight-entry cache.
+                            lease.tracks_extraction_owners = false;
+                            lease.settled_extractions.Clear();
+                            first.Remove("verification_id");
+                            VerificationScope.End(id);
+                            Assert.IsTrue(lease.cleanup_pending);
+                            Assert.That(lease.error, Does.Contain("FRAME_JOB_NOT_FOUND"));
+                            var altered = (JObject)first.DeepClone();
+                            altered["frames"][0]["sha256"] = "changed";
+                            Assert.AreEqual("FRAME_COMPLETION_UNVERIFIED", (string)JObject.FromObject(
+                                VerificationScope.RecoverFrames(id, altered.ToString()))["code"]);
+                            altered = (JObject)first.DeepClone();
+                            altered["verification_id"] = Guid.NewGuid().ToString("N");
+                            Assert.AreEqual("FRAME_JOB_OWNER_MISMATCH", (string)JObject.FromObject(
+                                VerificationScope.RecoverFrames(id, altered.ToString()))["code"]);
+                            altered.Remove("verification_id");
+                            altered["job_id"] = Guid.NewGuid().ToString("N");
+                            Assert.AreEqual("FRAME_JOB_OWNER_MISMATCH", (string)JObject.FromObject(
+                                VerificationScope.RecoverFrames(id, altered.ToString()))["code"]);
+                            Assert.IsTrue((bool)JObject.FromObject(VerificationScope.RecoverFrames(id, first.ToString()))["success"]);
+                            Assert.IsTrue(lease.cleanup_pending);
+                        }
+                        for (int attempt = 0; attempt < 2; ++attempt)
+                        {
+                            var ended = JObject.FromObject(VerificationScope.End(id));
+                            Assert.AreEqual("completed", (string)ended["data"]["status"], ended.ToString());
+                            Assert.IsFalse(lease.cleanup_pending);
+                            Assert.AreEqual(original, SerializedReferenceTransaction.HashFile(recording.path));
+                            Assert.IsTrue(outputs.All(File.Exists));
+                        }
+                    }
+                    finally { VerificationScope.End(id); }
+                }
+                var next = JObject.FromObject(VerificationScope.Start(10, false));
+                Assert.IsTrue((bool)next["success"]);
+                VerificationScope.End((string)next["data"]["job_id"]);
+            }
+            finally { foreach (var png in outputs) File.Delete(png); }
+            yield return new ExitPlayMode();
         }
         private void MakeReceipt(bool ready)
         {

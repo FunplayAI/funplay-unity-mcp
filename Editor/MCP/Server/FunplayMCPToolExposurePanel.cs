@@ -1,7 +1,6 @@
 // Copyright (C) Funplay. Licensed under MIT.
 
 using System;
-using System.Collections.Generic;
 using Funplay.Editor.Settings;
 using UnityEditor;
 using UnityEngine;
@@ -9,6 +8,80 @@ using UnityEngine.UIElements;
 
 namespace Funplay.Editor.MCP.Server
 {
+    // Keep the two choices in the panel. Opening a native popup can crash the
+    // Editor before a managed change callback (including when opened via Space).
+    internal sealed class ToolProfileSelector : VisualElement
+    {
+        private readonly Button toggle;
+        private readonly VisualElement choices = new VisualElement();
+        private readonly Action<string> changed;
+        private string current;
+
+        internal ToolProfileSelector(string label, string profile, Action<string> changed)
+        {
+            this.changed = changed;
+            var row = new VisualElement();
+            row.style.flexDirection = choices.style.flexDirection = FlexDirection.Row;
+            row.style.alignItems = Align.Center;
+            row.Add(new Label(label));
+            toggle = ActionButton("profile-toggle", "", () => SetOpen(!IsOpen));
+            row.Add(toggle);
+            Add(row);
+            choices.Add(ActionButton("profile-core", "Core", () => Select("core")));
+            choices.Add(ActionButton("profile-full", "Full", () => Select("full")));
+            choices.Add(ActionButton("profile-cancel", "Cancel", () => SetOpen(false)));
+            Add(choices);
+            RegisterCallback<KeyDownEvent>(evt =>
+            {
+                if (!IsOpen || evt.keyCode != KeyCode.Escape) return;
+                SetOpen(false);
+                evt.StopPropagation();
+            });
+            SetValueWithoutNotify(profile);
+            SetOpen(false);
+        }
+
+        private static Button ActionButton(string name, string caption, Action activate)
+        {
+            var button = new Button(activate) { name = name, text = caption, focusable = true };
+            button.style.flexGrow = 1;
+            // Editor panels do not consistently translate Space into NavigationSubmit.
+            button.RegisterCallback<KeyDownEvent>(evt =>
+            {
+                if (evt.keyCode != KeyCode.Space) return;
+                evt.StopImmediatePropagation();
+#if !UNITY_6000_0_OR_NEWER
+                evt.PreventDefault();
+#endif
+                activate();
+            }, TrickleDown.TrickleDown);
+            return button;
+        }
+
+        internal bool IsOpen => choices.style.display.value == DisplayStyle.Flex;
+
+        private void SetOpen(bool open)
+        {
+            choices.style.display = open ? DisplayStyle.Flex : DisplayStyle.None;
+            toggle.text = current + (open ? " ▴" : " ▾");
+            if (panel != null) (open ? choices.Q<Button>("profile-" + current) : toggle).Focus();
+        }
+
+        internal void SetValueWithoutNotify(string profile)
+        {
+            current = MCPToolExportPolicy.ToSettingValue(MCPToolExportPolicy.Parse(profile));
+            toggle.text = current + (IsOpen ? " ▴" : " ▾");
+        }
+
+        internal void Select(string profile)
+        {
+            var previous = current;
+            SetValueWithoutNotify(profile);
+            SetOpen(false);
+            if (previous != current) changed(current);
+        }
+    }
+
     internal sealed class FunplayMCPToolExposurePanel
     {
         private readonly ISettingsController _settings;
@@ -22,16 +95,9 @@ namespace Funplay.Editor.MCP.Server
 
         public void AddTo(VisualElement parent)
         {
-            var toolProfileChoices = new List<string> { "core", "full" };
-            var currentProfile = _settings.MCPToolExportProfile ?? "core";
-            var toolProfileField = new PopupField<string>(
-                "Tool Exposure",
-                toolProfileChoices,
-                Mathf.Max(0, toolProfileChoices.IndexOf(currentProfile)));
-            toolProfileField.SetValueWithoutNotify(currentProfile);
-            toolProfileField.RegisterValueChangedCallback(evt =>
+            var toolProfileField = new ToolProfileSelector("Tool Exposure", _settings.MCPToolExportProfile, profile =>
             {
-                _settings.MCPToolExportProfile = evt.newValue;
+                _settings.MCPToolExportProfile = profile;
                 _refreshStatus?.Invoke();
             });
             toolProfileField.style.flexGrow = 1;
@@ -42,7 +108,7 @@ namespace Funplay.Editor.MCP.Server
             // Gear button opening the full Tool Exposure settings window (per-tool checklist),
             // so the row's core/full quick-switch also offers one-click access to fine-grained control.
             // Pre-select the currently-active profile as the list to edit (read fresh on click), so
-            // switching the dropdown to "full" and opening the settings edits the full list, not core.
+            // switching to "full" and opening the settings edits the full list, not core.
             var settingsButton = new Button(() => FunplayToolExposureWindow.ShowWindow(_settings.MCPToolExportProfile))
             {
                 tooltip = "Open the Tool Exposure settings window"
@@ -66,7 +132,7 @@ namespace Funplay.Editor.MCP.Server
             settingsButton.style.marginTop = 0;
             settingsButton.style.marginBottom = 0;
 
-            // Row: the core/full dropdown grows to fill, the gear button sits on its right.
+            // Keep the gear next to the profile selector.
             var row = new VisualElement();
             row.style.flexDirection = FlexDirection.Row;
             row.style.alignItems = Align.Center;

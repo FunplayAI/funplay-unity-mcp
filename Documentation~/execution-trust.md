@@ -91,11 +91,21 @@ pages. Summary integrity status distinguishes verified bytes from a hash not che
 read; missing/changed payloads are not trusted or silently regenerated.
 
 Snapshots live under `Library/FunplayMcp/Executions`, with a 32 MiB payload quota, 128 receipt
-records, 24-hour retention and 4096 protected keyed receipts/tombstones. Admission/result
+records, 24-hour retention and 4096 protected keyed receipts/tombstones by default. Admission/result
 writes and explicit cleanup maintain retention; reads never expire/delete files. Old owned
 payloads can be evicted but retry tombstones remain, so an expired receipt cannot execute
 again accidentally. Capacity exhaustion fails closed. Corrupt/unwritable journals block new
 admission; a readable in-memory failure receipt discloses that it is no longer durable.
+
+Check `get_tool_capabilities(query="execute_code")` → `runtime.key_capacity`, or the execution
+receipt with `include_diagnostics=true`. At 90% usage, ordinary receipts also include
+`key_capacity` with a warning and remaining count. At the limit a **new** key returns
+`EXECUTION_KEY_CAPACITY` with `executed=false` and no job. Existing keys are checked first.
+The local project operator can confirm a one-way increase to 16384 in **Funplay → MCP
+Settings → Execution Keys** while idle. This updates the guarded journal, not the tool
+profile. It preserves receipts, payloads and expired-key protection. Larger journals cost
+more to write; older plugin versions may refuse them. The 8 MiB journal limit remains.
+Do not bypass capacity with unkeyed retries, cleanup, automatic forget or journal deletion.
 
 Explicit `execute_code(action=cancel, task_id=...)` can cancel before user code starts. It
 cannot interrupt a synchronous call; `EXECUTION_NOT_INTERRUPTIBLE` never claims a stop or
@@ -224,7 +234,7 @@ without replay; an ambiguous command outcome remains ambiguous. A successful mer
 `adopted_external_journal=true`, `evicted_receipts` and `commands_replayed=0`.
 
 After a merge, the oldest terminal receipt metadata may be evicted to stay within 128 records.
-Recovery does not delete result files or retire keys. A union exceeding 4096 protected keys
+Recovery does not delete result files or retire keys. A union exceeding the confirmed key limit
 or the tracked result/journal size limits stays blocked. The key cap deliberately fails closed
 rather than allowing an expired key to execute again. Missing or invalid journals, another
 detected rewrite during the guarded write, or unresolved I/O also remain blocked. A failed
@@ -265,10 +275,18 @@ limits auto to EventSystem dispatch. Explicit `input_route` choices never silent
 | Route | What is tested |
 | --- | --- |
 | `ui_eventsystem` | Raycast/top handler and synthetic pointer dispatch, not hardware polling |
-| `direct_button` | Direct uGUI button fallback; not EventSystem fidelity |
+| `direct_button` | Explicit left-click callback on the verified top uGUI Button; no simulated pointer sequence |
 | `physics` | Camera raycast and synthetic physics click messages |
 | `new_input_system` | Owned synthetic mouse consumed by actual Dynamic PlayerLoop updates |
 | `legacy_polling` | Explicit unsupported error; no fake legacy injection |
+
+For guarded clicks, match the intended GameObject to `raycast_at_point.data.click_receiver.object_id`
+and pass that exact ID as `target_id` on a UI route. The receiver may be a parent of the
+graphic. Inspect the same-frame `probe` and `mapping_valid`; never derive a new point by
+scaling Screen to Canvas. A mismatched display, blocker or receiver cannot be bypassed by
+direct callback or implicit fallback. Auto can try physics only on a verified empty hit chain
+with fallback enabled. `pointer_click_dispatched` and `button_callback_invoked` distinguish
+the two UI routes. Verify actual application state independently.
 
 New Input System jobs require an unpaused Play Mode and Dynamic input update mode. They do not
 change project input settings. `hold_frames` is 2..30 actual frames, with a 10-second wall-clock
@@ -367,6 +385,16 @@ explicit `end` after the underlying job settles. A read-only status does not ret
 Active ownership is journaled in SessionState for domain-reload diagnosis. It does not resume
 work or claim ownership in another Editor process. Business data, arbitrary callbacks,
 network effects, scene edits and unrelated dirty state are outside its rollback guarantee.
+
+The eight-entry extraction detail cache is independent of scope cleanup. Retain completed
+receipts for later evidence. Before eviction, an owned terminal job leaves a compact
+`settled_extractions` entry; ending the scope does not replay jobs or delete PNGs or video.
+For a **legacy** scope already stuck in `cleanup_pending`, supply the original completed
+extraction's `data` object as a JSON string to `verification_scope(action=recover_frames,
+verification_id=..., completed_extraction_json=...)` for each missing ID. This checks the
+same Editor, exclusive enrollment, decoder inactivity, frame indices and the SHA-256 of
+each original PNG. Then call `end` separately. Missing, changed or unowned evidence is
+not proof of settlement: preserve it and report the blocker.
 
 ## Selective serialized-reference transactions
 

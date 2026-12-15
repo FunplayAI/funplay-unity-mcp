@@ -22,7 +22,7 @@ namespace Funplay.Editor.MCP.Server
 
         private ISettingsController _settingsController;
         private MCPServerService _mcpServer;
-        private PopupField<string> _editProfileField;
+        private ToolProfileSelector _editProfileField;
         private Label _statusLabel;
         private Label _descriptionLabel;
         private ScrollView _toolScrollView;
@@ -53,11 +53,11 @@ namespace Funplay.Editor.MCP.Server
             {
                 window._editingProfile = editProfile;
                 // If the UI is already built (an existing window is being reused), reflect the change
-                // now - setting the PopupField value fires its callback, which reloads the tool list.
+                // now - selecting a different profile reloads the tool list.
                 // A freshly-created window whose CreateGUI hasn't run yet has a null field and will
                 // read _editingProfile when BuildUI runs.
                 if (window._editProfileField != null)
-                    window._editProfileField.value = editProfile;
+                    window._editProfileField.Select(editProfile);
             }
             window.Show();
         }
@@ -113,15 +113,14 @@ namespace Funplay.Editor.MCP.Server
 
             var activeProfile = GetActiveProfile();
             _editingProfile = ProfileChoices.Contains(_editingProfile) ? _editingProfile : activeProfile;
-            _editProfileField = new PopupField<string>("Edit Tool List", ProfileChoices, ProfileChoices.IndexOf(_editingProfile));
-            _editProfileField.style.marginBottom = 8;
-            _editProfileField.RegisterValueChangedCallback(evt =>
+            _editProfileField = new ToolProfileSelector("Edit Tool List", _editingProfile, profile =>
             {
-                _editingProfile = evt.newValue;
+                _editingProfile = profile;
                 LoadEditingTools();
                 RebuildToolList();
                 RefreshStatus();
             });
+            _editProfileField.style.marginBottom = 8;
             rootVisualElement.Add(_editProfileField);
 
             var buttonRow = new VisualElement();

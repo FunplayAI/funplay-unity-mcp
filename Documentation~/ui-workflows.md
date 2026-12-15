@@ -17,7 +17,7 @@ skills share this routing policy across all supported client targets.
 
 ## From design images to editable page prefabs
 
-Built-in `unity-ui-composition` v1.0.12 routes design-image tasks to its managed
+Built-in `unity-ui-composition` v1.1.0 routes design-image tasks to its managed
 `references/unity-ui-composition/image-to-prefab.md`. It adapts the useful Cocos v0.7.3
 workflow to Unity rather than adding another tool or inlining a long procedure into every task:
 
@@ -272,7 +272,15 @@ geometry or check a capture's validity without taking another screenshot.
 render and image coordinates. Pass a fresh capture ID to project into its resized output. Overlay
 Canvas coordinates and camera viewport offsets are handled separately. Camera depth/behind-plane
 flags are reported; these bounds do not prove visibility, masking, occlusion or click reachability.
-Use the raycast diagnostic and a visual capture to verify the intended target.
+In Play Mode, `center_raycast` samples the UI center without forcing layout.
+`center_mask_blockers` identifies active Mask/RectMask2D filters rejecting that point,
+not full pixel visibility or the opacity of the artwork. A target in the
+chain is not necessarily the top hit. Inspect `raycast_at_point` at the exact interaction
+point and compare the top hit and click receiver with the intended target before dispatch.
+The probe reports actual Screen, render, primary Overlay and raw hit data from one frame.
+If Editor Screen differs, only an unscaled, confirmed primary Overlay hit inside the common
+extent is usable. On `UI_COORDINATE_MISMATCH` stop, check display/layout and recapture.
+Do not switch routes or scale a point onto another control. See [input routes](execution-trust.md#select-an-honest-input-route).
 
 Recording receipts carry the same source/output geometry. Legacy mouse-drag dispatch remains
 synchronous: `duration` controls interpolation steps, not elapsed playback time. Its receipt

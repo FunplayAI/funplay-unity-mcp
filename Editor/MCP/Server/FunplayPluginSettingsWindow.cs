@@ -12,6 +12,7 @@ using UnityEngine.UIElements;
 using Funplay.Editor.DI;
 using Funplay.Editor.Services;
 using Funplay.Editor.Settings;
+using Funplay.Editor.State;
 using Funplay.Editor.Tools;
 
 namespace Funplay.Editor.MCP.Server
@@ -87,6 +88,7 @@ namespace Funplay.Editor.MCP.Server
             safetySection.style.marginBottom = 8;
             FunplayMCPSafetyPanel.AddTo(safetySection, _settingsController);
             content.Add(safetySection);
+            content.Add(CreateKeySection());
 
             var activitySection = CreateSection();
             activitySection.style.marginBottom = 8;
@@ -125,6 +127,43 @@ namespace Funplay.Editor.MCP.Server
 
             content.Add(debugSection);
             RefreshStatus();
+        }
+
+        private static VisualElement CreateKeySection()
+        {
+            var section = CreateSection();
+            section.style.marginBottom = 8;
+            section.Add(CreateSectionHeader("Execution Keys"));
+            var status = CreateHint("");
+            var expand = new Button { text = $"Expand to {ExecutionJobStore.ExpandedKeyLimit} protected keys…" };
+            var store = ExecutionJobService.Store;
+            void Refresh()
+            {
+                var capacity = store?.KeyCapacity;
+                bool available = capacity != null && store.Error == null;
+                status.text = available
+                    ? $"{capacity["used"]} / {capacity["limit"]} protected keys · {capacity["remaining"]} remaining. " +
+                        (capacity["warning"] == null ? "" : "Low capacity. ") + "Cleanup does not release keys."
+                    : "Execution journal unavailable. Preserve existing history.";
+                expand.SetEnabled(available && (bool)capacity["expansion_available"] && store.ActiveId == null);
+            }
+            expand.clicked += () =>
+            {
+                int limit = (int)store.KeyCapacity["limit"];
+                if (!EditorUtility.DisplayDialog("Expand execution key capacity?",
+                    $"Increase this project's limit from {limit} to {ExecutionJobStore.ExpandedKeyLimit}? " +
+                    "This one-way change preserves keys and receipts. Larger journals cost more to write. " +
+                    "Older versions may not load the expanded history. No code will run.",
+                    "Expand and keep keys", "Cancel")) return;
+                var error = store.ExpandKeyLimit(limit, true);
+                Refresh();
+                if (error != null) EditorUtility.DisplayDialog("Expansion not confirmed", error, "OK");
+            };
+            section.Add(status);
+            section.Add(expand);
+            Refresh();
+            section.schedule.Execute(Refresh).Every(2000);
+            return section;
         }
 
         private void RefreshStatus()

@@ -2,14 +2,69 @@
 
 using System;
 using System.IO;
+using System.Linq;
+using Funplay.Editor.MCP.Server;
 using Funplay.Editor.Services;
 using Funplay.Editor.Settings;
 using NUnit.Framework;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.UIElements;
 
 namespace Funplay.Editor
 {
     public sealed class SettingsControllerTests
     {
+        [Test]
+        public void ToolExposure_InlineSwitchAndCancelPreserveBothCustomLists()
+        {
+            if (Application.isBatchMode) Assert.Ignore("Requires Editor UI.");
+            var project = CreateTempProjectPath();
+            var window = ScriptableObject.CreateInstance<EditorWindow>();
+            try
+            {
+                var paths = new TestApplicationPaths(project);
+                var settings = new SettingsController(paths) {
+                    MCPCoreTools = new[] { "get_editor_state" }, MCPFullTools = new[] { "get_console_logs" }
+                };
+                int changed = 0;
+                window.ShowUtility();
+                new FunplayMCPToolExposurePanel(settings, () => changed++).AddTo(window.rootVisualElement);
+                var selector = window.rootVisualElement.Q<ToolProfileSelector>();
+                Assert.IsNull(selector.Q<PopupField<string>>());
+                void Submit(string name)
+                {
+                    var target = selector.Q<Button>("profile-" + name);
+                    using (var evt = NavigationSubmitEvent.GetPooled()) { evt.target = target; target.SendEvent(evt); }
+                }
+                void Key(KeyCode code)
+                {
+                    var target = selector.Q<Button>("profile-toggle");
+                    target.Focus();
+                    using (var evt = KeyDownEvent.GetPooled(new Event { type = EventType.KeyDown, keyCode = code }))
+                    { evt.target = target; target.SendEvent(evt); }
+                }
+                var original = ReadSettingsJson(project);
+                Key(KeyCode.Space);
+                Assert.IsTrue(selector.IsOpen);
+                Key(KeyCode.Escape);
+                Assert.IsFalse(selector.IsOpen);
+                Submit("toggle"); Submit("cancel");
+                Assert.AreEqual(original, ReadSettingsJson(project));
+                Assert.AreEqual(0, changed);
+                foreach (var profile in new[] { "full", "core" })
+                {
+                    Submit("toggle"); Submit(profile);
+                    var reloaded = new SettingsController(paths);
+                    Assert.AreEqual(profile, reloaded.MCPToolExportProfile);
+                    CollectionAssert.AreEqual(new[] { profile == "full" ? "get_console_logs" : "get_editor_state" },
+                        new MCPToolExporter(reloaded).ExportTools().Select(t => (string)t["name"]));
+                }
+                Assert.AreEqual(2, changed);
+            }
+            finally { window.Close(); DeleteTempProjectPath(project); }
+        }
+
         [Test]
         public void NewSettings_EnableExecuteCodeSafetyChecksByDefault()
         {

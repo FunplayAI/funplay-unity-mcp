@@ -76,7 +76,7 @@ Or add the scoped registry manually in `Packages/manifest.json`:
     }
   ],
   "dependencies": {
-    "com.gamebooom.unity.mcp": "0.8.0"
+    "com.gamebooom.unity.mcp": "0.8.1"
   }
 }
 ```
@@ -95,9 +95,9 @@ If the window reports a fallback port, do not use a client entry that still targ
 
 Direct in-process HTTP is the default transport. If you need stronger connection continuity across Unity script recompiles or Play Mode domain reloads, enable **Experimental Broker Mode** in the MCP Server window. It runs a tiny local broker with Unity's bundled Mono, keeps the same `127.0.0.1` port for MCP clients, and requires no client config change.
 
-Open **Funplay → Tool Exposure** if you want to edit the exact tools exposed by `core` or `full`.
+Switch `core` / `full` inline in **MCP Server → Tool Exposure** (Space opens, Escape cancels). Edit the two tool lists separately in **Funplay → Tool Exposure**.
 
-Open **Funplay → MCP Settings** if you need to adjust `execute_code` safety defaults or plugin debug logging.
+Open **Funplay → MCP Settings** for `execute_code` safety, logging and **Execution Keys**. At 90% usage receipts warn of low capacity. A local operator can confirm a one-way increase from 4096 to 16384 without dropping protected keys.
 
 ### 3. Configure Your AI Client
 
@@ -115,7 +115,9 @@ Version 0.7.0 keeps these two built-in skills and adds four task-specific refere
 
 Version 0.7.1 adds execution-trust guidance to both built-ins, including project identity, actual frame progress, strict input routes, owned verification cleanup and conditional handling of blocking native Unity dialogs. The shared blue setup card reports MCP and Skills issues with one **Reconfigure MCP + Skills** action; resolving one issue preserves the other. See [execution trust and migration](Documentation~/execution-trust.md).
 
-Built-in UI Skill v1.0.12 adds an on-demand design-image-to-prefab reference: map independent assets/controls/states, author reusable saved pages and compare actual Unity captures at a common scale region by region. Existing prefab structure, project baselines, TMP conventions and safe-area policy remain authoritative; image generation is optional, and unresolved design details require clarification. No MCP tool is added.
+Built-in UI Skill v1.1.0 includes an on-demand design-image-to-prefab reference: map independent assets/controls/states, author reusable saved pages and compare actual Unity captures at a common scale region by region. Existing prefab structure, project baselines, TMP conventions and safe-area policy remain authoritative; image generation is optional, and unresolved design details require clarification. No MCP tool is added.
+
+For overlapping UI, check `raycast_at_point` and pass the intended receiver's `object_id` to `simulate_mouse_click` as `target_id`. Stop on `UI_COORDINATE_MISMATCH`; never guess a new scale. Scoped recording extractions can finish cleanup beyond the eight most recent receipts. See [input checks and legacy frame recovery](Documentation~/execution-trust.md).
 
 If you prefer to edit config files manually, use the examples below as fallback references. Replace `<project>` with this project's entry name, `<port>` with its port and `<project-id>` with the ID in its full bound URL -- copy these from the MCP Server window, not from a different Editor:
 
@@ -474,7 +476,7 @@ Names and argument names must match `[a-z][a-z0-9_-]{0,63}`. Required, unknown, 
 
 ## Built-in Tools
 
-Version 0.8.0 includes **185 tool functions** across 43 modules, with 40 high-frequency tools exposed by default. See [execution trust and verification](Documentation~/execution-trust.md) for journal compatibility/recovery, recoverable execution tasks, bounded JSON snapshots, identity migration, strict input, owned cleanup, reference preservation and evidence reuse.
+Version 0.8.1 includes **185 tool functions** across 43 modules, with 40 high-frequency tools exposed by default. See [execution trust and verification](Documentation~/execution-trust.md) for journal compatibility/recovery, recoverable execution tasks, bounded JSON snapshots, identity migration, strict input, owned cleanup, reference preservation and evidence reuse.
 
 Project-specific `execute_code` calls now journal a task before running. Use a unique `request_key` and recover lost responses through `get_task(kind=execution)`; serialization failures and transport timeouts do not mean a write was rolled back. Large JSON results use hashed item/text pages instead of truncation or re-execution. Update the built-in Project Skills after upgrading.
 
