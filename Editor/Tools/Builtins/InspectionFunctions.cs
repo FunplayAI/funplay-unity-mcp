@@ -103,13 +103,18 @@ namespace Funplay.Editor.Tools.Builtins
             });
         }
 
-        [Description("Discover implemented tools versus tools currently exposed by the active Core/Full configuration, including disabled tools. This is read-only; it never enables tools. Prefer structured tools for supported tasks; execute_code is a fallback for project-specific gaps.")]
+        [Description("Discover implemented versus exposed tools. Lite reports only enabled targets; use search_tools for inputs. Read-only; never enables tools. Prefer structured tools for supported tasks; execute_code is a fallback for project-specific gaps.")]
         [ReadOnlyTool]
         public static object GetToolCapabilities([ToolParam("Optional name substring", Required = false)] string query = null)
         {
             var settings = RootScopeServices.Services?.GetService(typeof(ISettingsController)) as ISettingsController;
             var profile = MCPToolExportPolicy.Parse(settings?.MCPToolExportProfile);
+            bool lite = profile == MCPToolExportProfile.Lite;
+            bool Allowed(string name) => ToolRegistry.IsEnabled(name) && (!lite || !MCPLiteTools.IsWrapper(name)) &&
+                MCPToolExportPolicy.IsToolAllowed(name, profile, settings?.MCPCoreToolsConfigured ?? false,
+                    settings?.MCPCoreTools, settings?.MCPFullToolsConfigured ?? false, settings?.MCPFullTools);
             var names = ToolRegistry.MethodCache.Keys.Concat(ToolRegistry.ManualTools.Keys).Distinct().OrderBy(x => x).Where(x => string.IsNullOrEmpty(query) || x.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0);
+            if (lite) names = names.Where(Allowed);
             var keyCapacity = State.ExecutionJobService.Store?.KeyCapacity;
             return Response.Success("Tool implementation and exposure are separate capabilities.", new
             {
@@ -119,8 +124,8 @@ namespace Funplay.Editor.Tools.Builtins
                 tools = names.Select(name => new
                 {
                     name, implemented = true, enabled = ToolRegistry.IsEnabled(name),
-                    exposed = ToolRegistry.IsEnabled(name) && MCPToolExportPolicy.IsToolAllowed(name, profile, settings?.MCPCoreToolsConfigured ?? false, settings?.MCPCoreTools, settings?.MCPFullToolsConfigured ?? false, settings?.MCPFullTools),
-                    read_only = ToolRegistry.GetMethod(name) != null && ToolRegistry.IsReadOnly(ToolRegistry.GetMethod(name)),
+                    exposed = Allowed(name),
+                    read_only = !ToolRegistry.HasManualOverride(name) && ToolRegistry.GetMethod(name) != null && ToolRegistry.IsReadOnly(ToolRegistry.GetMethod(name)),
                     runtime = name == "extract_recording_frames" ? RecordingEvidenceService.DecoderAvailability() :
                         name == "simulate_mouse_click" || name == "simulate_mouse_drag" ? State.InputFrameJob.Availability() :
                         name == "execute_code" || name == "replay_execute_code" ? (object)new {
@@ -134,7 +139,8 @@ namespace Funplay.Editor.Tools.Builtins
                             journal_available = State.ExecutionJobService.JournalAvailable } : null,
                     role = name == "execute_code" ? "fallback" : "structured"
                 }).ToArray(),
-                hint = "If implemented but unexposed, adjust MCP Server tool exposure deliberately; do not assume the plugin lacks the capability."
+                hint = lite ? MCPLiteTools.Guidance :
+                    "If implemented but unexposed, adjust MCP Server tool exposure deliberately; do not assume the plugin lacks the capability."
             });
         }
     }

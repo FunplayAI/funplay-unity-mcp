@@ -52,17 +52,70 @@ namespace Funplay.Editor
                 Submit("toggle"); Submit("cancel");
                 Assert.AreEqual(original, ReadSettingsJson(project));
                 Assert.AreEqual(0, changed);
-                foreach (var profile in new[] { "full", "core" })
+                var summary = window.rootVisualElement.Q<Label>("tool-exposure-summary");
+                var warning = window.rootVisualElement.Q<Label>("lite-approval-warning");
+                foreach (var profile in new[] { "lite", "full", "core" })
                 {
                     Submit("toggle"); Submit(profile);
                     var reloaded = new SettingsController(paths);
                     Assert.AreEqual(profile, reloaded.MCPToolExportProfile);
+                    var exporter = new MCPToolExporter(reloaded);
+                    var visible = exporter.ExportTools();
                     CollectionAssert.AreEqual(new[] { profile == "full" ? "get_console_logs" : "get_editor_state" },
-                        new MCPToolExporter(reloaded).ExportTools().Select(t => (string)t["name"]));
+                        exporter.ExportTargetTools().Select(t => (string)t["name"]));
+                    StringAssert.Contains($"{visible.Count} definitions", summary.text);
+                    StringAssert.Contains($"~{MCPToolExporter.EstimateDefinitionTokens(visible):N0} tokens", summary.text);
+                    Assert.AreEqual(profile == "lite" ? DisplayStyle.Flex : DisplayStyle.None, warning.style.display.value);
+                    if (profile == "lite")
+                    {
+                        StringAssert.Contains("call_tool", warning.text);
+                        StringAssert.Contains("1 on demand", summary.text);
+                        settings.MCPCoreTools = Array.Empty<string>();
+                        StringAssert.Contains("0 on demand", summary.text);
+                        settings.MCPCoreTools = new[] { "get_editor_state" };
+                    }
+                    else
+                        CollectionAssert.AreEqual(new[] { profile == "full" ? "get_console_logs" : "get_editor_state" },
+                            visible.Select(t => (string)t["name"]));
                 }
-                Assert.AreEqual(2, changed);
+                Assert.AreEqual(3, changed);
             }
             finally { window.Close(); DeleteTempProjectPath(project); }
+        }
+
+        [Test]
+        public void LiteSharesCorePermissionsIncludingExplicitEmptyListAndPersistsWithoutChangingFull()
+        {
+            var project = CreateTempProjectPath();
+            try
+            {
+                var paths = new TestApplicationPaths(project);
+                var settings = new SettingsController(paths);
+                Assert.AreEqual("core", settings.MCPToolExportProfile);
+                Assert.AreEqual(MCPToolExportProfile.Core, MCPToolExportPolicy.Parse("unknown"));
+                var original = new MCPToolExporter(settings).ExportTools().Select(t => (string)t["name"]).ToArray();
+                settings.MCPFullTools = new[] { "create_game_object" };
+                settings.MCPToolExportProfile = " LiTe ";
+                var lite = new SettingsController(paths);
+                Assert.AreEqual("lite", lite.MCPToolExportProfile);
+                Assert.AreEqual(MCPToolExportProfile.Lite, MCPToolExportPolicy.Parse(lite.MCPToolExportProfile));
+                Assert.IsFalse(lite.MCPCoreToolsConfigured);
+                var exporter = new MCPToolExporter(lite);
+                CollectionAssert.AreEqual(original, exporter.ExportTargetTools().Select(t => (string)t["name"]));
+
+                lite.MCPCoreTools = Array.Empty<string>();
+                var empty = new SettingsController(paths);
+                Assert.IsTrue(empty.MCPCoreToolsConfigured);
+                Assert.IsEmpty(new MCPToolExporter(empty).ExportTargetTools());
+                empty.MCPCoreTools = new[] { "get_scene_info" };
+                empty.MCPToolExportProfile = "core";
+                CollectionAssert.AreEqual(new[] { "get_scene_info" },
+                    new MCPToolExporter(empty).ExportTools().Select(t => (string)t["name"]));
+                empty.MCPToolExportProfile = "full";
+                CollectionAssert.AreEqual(new[] { "create_game_object" },
+                    new MCPToolExporter(empty).ExportTools().Select(t => (string)t["name"]));
+            }
+            finally { DeleteTempProjectPath(project); }
         }
 
         [Test]

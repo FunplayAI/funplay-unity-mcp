@@ -12,7 +12,7 @@ namespace Funplay.Editor.Tests
     public sealed class ProjectSkillReferencesTests
     {
         private static readonly string[] Platforms =
-            { "codex", "claude", "cursor", "opencode", "dsh", "antigravity", "pi", "vscode", "trae", "kiro", "kimi" };
+            { "codex", "claude", "cursor", "opencode", "dsh", "antigravity", "pi", "vscode", "trae", "kiro", "kimi", "qoder", "codebuddy", "trae_cli" };
         private string projectRoot;
 
         [SetUp]
@@ -63,13 +63,85 @@ namespace Funplay.Editor.Tests
         [Test]
         public void CombinedConfigurationExportsEveryTargetWithoutReferenceCollisions()
         {
+            CollectionAssert.AreEquivalent(Platforms, ProjectSkillsManager.GetSupportedPlatforms());
             ProjectSkillsManager.ApplyConfiguration(projectRoot, Platforms, Array.Empty<string>());
             foreach (var platform in Platforms)
                 Assert.IsFalse(Current(platform).HasUpdates, platform);
             var paths = Directory.GetFiles(projectRoot, "*.md", SearchOption.AllDirectories)
                 .Where(path => path.Contains(Path.DirectorySeparatorChar + "references" + Path.DirectorySeparatorChar))
                 .ToArray();
-            Assert.AreEqual(60, paths.Length, "Pi and Antigravity share one managed .agents/skills directory.");
+            Assert.AreEqual(72, paths.Length, "Pi and Antigravity share .agents/skills. TRAE IDE and CLI share .trae/skills at the Git root.");
+        }
+
+        [TestCase("VS Code Insiders", "GitHub Copilot", ".github")]
+        [TestCase("Qoder CN CLI", "Qoder IDE", ".qoder")]
+        [TestCase("WorkBuddy Code IDE 5+", "CodeBuddy IDE 4.x", ".codebuddy")]
+        public void EditionsShareOneSkillRootAndUpgradeNotification(string first, string second, string folder)
+        {
+            var platform = ProjectSkillsManager.GetPlatformIdForConfigTarget(first);
+            Apply(platform);
+            var root = Path.Combine(projectRoot, folder, "skills");
+            var entry = Path.Combine(root, "funplay-unity-mcp-workflow", "SKILL.md");
+            Assert.IsTrue(File.Exists(entry));
+            CollectionAssert.Contains(ProjectSkillsManager.GetGeneratedPathsForPlatform(
+                projectRoot, ProjectSkillsManager.LoadManifest(projectRoot), platform), root);
+            Assert.AreEqual(FunplayMCPProjectSkillsNoticePanel.NoticeKind.None,
+                FunplayMCPProjectSkillsNoticePanel.Evaluate(projectRoot, second).Kind);
+            File.Delete(entry);
+            Assert.AreEqual(FunplayMCPProjectSkillsNoticePanel.NoticeKind.NeedsUpdate,
+                FunplayMCPProjectSkillsNoticePanel.Evaluate(projectRoot, second).Kind);
+            Apply(ProjectSkillsManager.GetPlatformIdForConfigTarget(second));
+            Assert.IsTrue(File.Exists(entry));
+            Assert.IsFalse(Current(platform).HasUpdates);
+        }
+
+        [TestCase("trae")]
+        [TestCase("trae_cli")]
+        [TestCase("qoder")]
+        [TestCase("codebuddy")]
+        [TestCase("vscode")]
+        public void FirstSetupProtectsUserOwnedEntryInAnEditionDirectory(string platform)
+        {
+            var root = ProjectSkillsManager.GetAdditionalSkillsRoot(projectRoot, platform);
+            var path = Path.Combine(root, "funplay-unity-ui-composition", "SKILL.md");
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            File.WriteAllText(path, "Local instructions");
+            CollectionAssert.Contains(ProjectSkillsManager.GetPlatformConflictPaths(projectRoot, new[] { platform }), path);
+            Assert.Throws<InvalidOperationException>(() => Apply(platform));
+            Assert.AreEqual("Local instructions", File.ReadAllText(path));
+            Assert.IsFalse(File.Exists(ProjectSkillsManager.GetManifestPath(projectRoot)));
+        }
+
+        [TestCase("trae")]
+        [TestCase("trae_cli")]
+        public void DisablingOneTraeEditionDoesNotRemoveTheOthersSharedSkills(string remaining)
+        {
+            ProjectSkillsManager.ApplyConfiguration(projectRoot, new[] { "trae", "trae_cli" }, Array.Empty<string>());
+            var path = Current("trae_cli").Files.First().Path;
+            Assert.AreEqual(path, Current("trae").Files.First().Path);
+            Apply(remaining);
+            Assert.IsTrue(File.Exists(path));
+            Assert.IsFalse(Current(remaining).HasUpdates);
+            ProjectSkillsManager.ApplyConfiguration(projectRoot, Array.Empty<string>(), Array.Empty<string>());
+            Assert.IsFalse(File.Exists(path));
+        }
+
+        [Test]
+        public void NestedTraeCliUsesTheRepositoryWhileIdeStaysInTheUnityProject()
+        {
+            var unity = Path.Combine(projectRoot, "Client", "Unity");
+            Directory.CreateDirectory(unity);
+            var ide = Path.Combine(unity, ".trae", "skills", "funplay-unity-ui-composition", "SKILL.md");
+            var cli = Path.Combine(projectRoot, ".trae", "skills", "funplay-unity-ui-composition", "SKILL.md");
+            ProjectSkillsManager.ApplyConfiguration(unity, new[] { "trae", "trae_cli" }, Array.Empty<string>());
+            Assert.IsTrue(File.Exists(ide));
+            Assert.IsTrue(File.Exists(cli));
+            ProjectSkillsManager.ApplyConfiguration(unity, new[] { "trae_cli" }, Array.Empty<string>());
+            Assert.IsFalse(File.Exists(ide));
+            Assert.IsTrue(File.Exists(cli));
+            ProjectSkillsManager.ApplyConfiguration(unity, new[] { "trae" }, Array.Empty<string>());
+            Assert.IsTrue(File.Exists(ide));
+            Assert.IsFalse(File.Exists(cli));
         }
 
         [TestCaseSource(nameof(Platforms))]
@@ -200,8 +272,8 @@ namespace Funplay.Editor.Tests
             foreach (var file in Current(platform).Files)
             {
                 File.WriteAllText(file.Path, File.ReadAllText(file.Path)
-                    .Replace("unity-mcp-workflow@1.1.0", "unity-mcp-workflow@1.0.11")
-                    .Replace("unity-ui-composition@1.1.0", "unity-ui-composition@1.0.12"));
+                    .Replace("unity-mcp-workflow@1.1.1", "unity-mcp-workflow@1.0.11")
+                    .Replace("unity-ui-composition@1.1.1", "unity-ui-composition@1.0.12"));
                 foreach (var relative in ProjectSkillReferences.GetForSkill(file.SkillId).Keys)
                     File.Delete(Path.Combine(Path.GetDirectoryName(file.Path), relative));
             }

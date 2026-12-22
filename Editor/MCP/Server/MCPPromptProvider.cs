@@ -19,6 +19,7 @@ namespace Funplay.Editor.MCP.Server
         private readonly string _projectName;
         private readonly string _projectPath;
         private readonly MCPResourceProvider _resourceProvider;
+        private readonly MCPToolExporter _tools;
         private static readonly object WarningLock = new object();
         private static readonly HashSet<string> LoggedWarnings = new HashSet<string>(StringComparer.Ordinal);
 
@@ -91,11 +92,13 @@ namespace Funplay.Editor.MCP.Server
 
         private List<ProjectPromptLoader.ProjectPrompt> _projectPrompts;
 
-        public MCPPromptProvider(string projectName, string projectPath, MCPResourceProvider resourceProvider = null)
+        public MCPPromptProvider(string projectName, string projectPath, MCPResourceProvider resourceProvider = null,
+            MCPToolExporter tools = null)
         {
             _projectName = string.IsNullOrEmpty(projectName) ? "Unity Project" : projectName;
             _projectPath = string.IsNullOrEmpty(projectPath) ? "Unknown" : projectPath;
             _resourceProvider = resourceProvider;
+            _tools = tools;
         }
 
         // Project-authored prompts from <projectRoot>/mcp-prompts/*.md, loaded once per provider
@@ -358,6 +361,7 @@ Guidance: keep the scene minimal; save only the assets you intentionally create 
                 (!MCPRecoveryGuidance.Allowed("prepare_editor") || !MCPRecoveryGuidance.Allowed("get_task")))
                 body = "The recoverable preparation workflow is not fully exposed by the current configuration. Inspect tools/list and available exact-state readers; do not widen custom exposure, guess hidden tools or replay an interrupted mutation. Report the missing preparation/status capability before changing Editor mode.";
             body += "\n\n" + MCPRecoveryGuidance.Describe();
+            if (_tools?.IsLite == true) body = MCPLiteTools.Guidance + "\n\n" + body;
             var header = $"Unity project: {_projectName} ({_projectPath}).\n\n";
 
             var messages = new List<object>

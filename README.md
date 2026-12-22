@@ -76,7 +76,7 @@ Or add the scoped registry manually in `Packages/manifest.json`:
     }
   ],
   "dependencies": {
-    "com.gamebooom.unity.mcp": "0.8.1"
+    "com.gamebooom.unity.mcp": "0.8.2"
   }
 }
 ```
@@ -95,7 +95,15 @@ If the window reports a fallback port, do not use a client entry that still targ
 
 Direct in-process HTTP is the default transport. If you need stronger connection continuity across Unity script recompiles or Play Mode domain reloads, enable **Experimental Broker Mode** in the MCP Server window. It runs a tiny local broker with Unity's bundled Mono, keeps the same `127.0.0.1` port for MCP clients, and requires no client config change.
 
-Switch `core` / `full` inline in **MCP Server → Tool Exposure** (Space opens, Escape cancels). Edit the two tool lists separately in **Funplay → Tool Exposure**.
+Choose **Core** (default), **Lite** or **Full** inline in **MCP Server → Tool Exposure** (Space opens, Escape cancels), then reconnect the client. **Funplay → Tool Exposure** edits the shared Core/Lite list and a separate Full list. Both windows estimate the cost of the visible definitions (serialized UTF-8 bytes ÷ 4, rounded up). This excludes responses and is not a billing estimate.
+
+Lite normally advertises just `get_editor_state`, `search_tools` and `call_tool`. If you disable the state reader in Core it disappears here too. The two adapters are not extra built-in actions. Lite never enables a hidden tool or silently switches profiles.
+
+1. Call `search_tools` with `{"query":"场景截图"}` or an exact name such as `get_task`. It returns the enabled targets' schemas and read-only hints. The default is 3 results; use `limit` from 1 to 5.
+2. Check the target and inputs before approving: **do not auto-approve `call_tool`**. It can edit the project or run code. For example, call it with `{"name":"get_scene_info","arguments":{}}`. For clients without nested objects use `argumentsJson` (a JSON object string) instead of `arguments`.
+3. Verify project identity first. Pass `expected_context` on the wrapper, not inside target inputs. The target's normal task IDs, request keys, images and recovery rules still apply. Use Core if your client requires individual tool approval controls.
+
+Tool counts depend on the project. With the Input System enabled, the standard Core/Full lists have 40/185 tools. Legacy-only projects omit the two keyboard tools.
 
 Open **Funplay → MCP Settings** for `execute_code` safety, logging and **Execution Keys**. At 90% usage receipts warn of low capacity. A local operator can confirm a one-way increase from 4096 to 16384 without dropping protected keys.
 
@@ -105,7 +113,9 @@ Use the built-in **One-Click MCP Configuration** in the `Funplay > MCP Server` w
 
 Select your target client, click **Configure**, and the package writes the recommended MCP config entry for you.
 
-For Claude Code, Cursor, Kimi Code, VS Code / Copilot, Trae, Kiro, Codex, OpenCode, DeepSeek Harness, Antigravity and Pi, click **Configure + Skills** to also install both built-in project skills. Pi and Antigravity share their workspace's `.agents/skills`; disabling only one does not remove the other's managed copies. Other clients retain their existing Skills locations.
+For supported clients, **Configure + Skills** also installs both built-in project skills. Pi and Antigravity share the workspace's `.agents/skills`; disabling one leaves the other's managed copies intact.
+
+Select the exact edition. VS Code, VS Code Insiders and native GitHub Copilot use separate configurations; refreshing Copilot preserves existing tool restrictions. Qoder IDE, Qoder CLI / App, Qoder CN IDE and Qoder CN CLI write only the selected configuration and share project `.qoder/skills`. CodeBuddy IDE 4.x and WorkBuddy Code IDE 5+ share `.codebuddy/skills`. TRAE IDE uses project `.trae/mcp.json`; TRAE CLI 2 uses `.trae/traecli.toml` at the Git root (project root if none). Claude Code honors `CLAUDE_CONFIG_DIR`.
 
 VS Code and OpenCode JSONC updates retain comments, trailing commas and unrelated source text. Strict JSON clients reject comments/trailing commas; both formats reject duplicate keys, malformed roots and non-object server containers. Remote-entry updates preserve custom options; disabled, command-based or manually repointed entries require review. JSON writes use a temporary file and best-effort unchanged-content checks before atomic replacement, not a cross-process transaction. Read-only and symlinked config files are left for manual review. Viewing the panel does not change real client configuration.
 
@@ -115,7 +125,7 @@ Version 0.7.0 keeps these two built-in skills and adds four task-specific refere
 
 Version 0.7.1 adds execution-trust guidance to both built-ins, including project identity, actual frame progress, strict input routes, owned verification cleanup and conditional handling of blocking native Unity dialogs. The shared blue setup card reports MCP and Skills issues with one **Reconfigure MCP + Skills** action; resolving one issue preserves the other. See [execution trust and migration](Documentation~/execution-trust.md).
 
-Built-in UI Skill v1.1.0 includes an on-demand design-image-to-prefab reference: map independent assets/controls/states, author reusable saved pages and compare actual Unity captures at a common scale region by region. Existing prefab structure, project baselines, TMP conventions and safe-area policy remain authoritative; image generation is optional, and unresolved design details require clarification. No MCP tool is added.
+Built-in UI Skill v1.1.1 includes an on-demand design-image-to-prefab reference: map independent assets/controls/states, author reusable saved pages and compare actual Unity captures at a common scale region by region. Existing prefab structure, project baselines, TMP conventions and safe-area policy remain authoritative; image generation is optional, and unresolved design details require clarification. No MCP tool is added.
 
 For overlapping UI, check `raycast_at_point` and pass the intended receiver's `object_id` to `simulate_mouse_click` as `target_id`. Stop on `UI_COORDINATE_MISMATCH`; never guess a new scale. Scoped recording extractions can finish cleanup beyond the eight most recent receipts. See [input checks and legacy frame recovery](Documentation~/execution-trust.md).
 
@@ -377,7 +387,7 @@ Open your AI client and try: *"Create a 3D platformer level with 5 floating plat
 - **Resources & Prompts** — Live project context, scene/selection/error resources, resource templates, and reusable workflow prompts
 - **Input Simulation + Screenshots** — Drive play mode with keyboard/mouse simulation and verify results with game/scene captures. v0.7.2 adds real-frame continuous mouse/single-touch dragging, bounded waiting and owned cleanup; see [timing and backend limits](Documentation~/execution-trust.md#continuous-dragging-and-single-touch-gestures).
 - **Built-in Updating** — Check for updates from the Unity menu and either re-pull the Git package or auto-import the latest `unitypackage`
-- **One-Click Client Configuration** — Generate MCP config entries for Claude Code, Cursor, Kimi, LM Studio, VS Code, Kiro, Trae, Codex, OpenCode, DeepSeek Harness, Antigravity and Pi directly from the Unity window
+- **One-Click Client Configuration** — Generate MCP config entries for Claude Code, Cursor, Kimi, LM Studio, VS Code / Insiders, GitHub Copilot, Qoder, CodeBuddy, WorkBuddy, Kiro, TRAE IDE / CLI, Codex, OpenCode, DeepSeek Harness, Antigravity and Pi directly from the Unity window
 - **Tool Exposure Control** — Edit the exact tools exposed by `core` and `full`
 - **Project Skills Manager** — Configure project-level skills for supported AI clients, with built-in `unity-mcp-workflow` and `unity-ui-composition` guidance
 - **MCP Settings** — Adjust `execute_code` safety defaults and enable verbose plugin debug logging when troubleshooting MCP connections or tool execution
@@ -441,7 +451,7 @@ The table below compares this repository with Unity Technologies' official `com.
 | License | MIT, open source | Unity Terms of Service, proprietary |
 | Deployment | Local HTTP MCP server in Editor, no cloud | Editor + native Relay subprocess + Unity Cloud backend |
 | Billing | Free, user brings their own AI client | Credits-based (Unity Dashboard) |
-| Tool exposure | 185 tools across 43 modules, `core` (40) / `full` profiles | ~15 MCP tools (mostly `Manage*` families) |
+| Tool exposure | 185 tools across 43 modules, `lite` (3) / `core` (40) / `full` profiles | ~15 MCP tools (mostly `Manage*` families) |
 | Generic escape hatch | `execute_code` — Roslyn-first in-memory compile, `IFunplayCommand` + Undo, no sandbox (client-side approval) | `RunCommand` — namespace blacklist sandbox |
 | Play mode validation | Full loop: enter / simulate input / capture / read logs / exit | Enter/Exit only; no input simulation |
 | Asset generators | Not built-in (compose external APIs via `execute_code`) | Native Image / Mesh / PBR / Sound / Animation generators |
@@ -476,7 +486,7 @@ Names and argument names must match `[a-z][a-z0-9_-]{0,63}`. Required, unknown, 
 
 ## Built-in Tools
 
-Version 0.8.1 includes **185 tool functions** across 43 modules, with 40 high-frequency tools exposed by default. See [execution trust and verification](Documentation~/execution-trust.md) for journal compatibility/recovery, recoverable execution tasks, bounded JSON snapshots, identity migration, strict input, owned cleanup, reference preservation and evidence reuse.
+Version 0.8.2 includes **185 tool functions** across 43 modules, with 40 high-frequency tools exposed by default. See [execution trust and verification](Documentation~/execution-trust.md) for journal compatibility/recovery, recoverable execution tasks, bounded JSON snapshots, identity migration, strict input, owned cleanup, reference preservation and evidence reuse.
 
 Project-specific `execute_code` calls now journal a task before running. Use a unique `request_key` and recover lost responses through `get_task(kind=execution)`; serialization failures and transport timeouts do not mean a write was rolled back. Large JSON results use hashed item/text pages instead of truncation or re-execution. Update the built-in Project Skills after upgrading.
 

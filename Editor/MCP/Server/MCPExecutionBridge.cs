@@ -97,7 +97,7 @@ namespace Funplay.Editor.MCP.Server
                         return error;
                     }
 
-                    functionCall.IsReadOnly = method != null &&
+                    functionCall.IsReadOnly = manualTool == null && method != null &&
                         method.GetCustomAttribute<ReadOnlyToolAttribute>() != null;
                     arguments.TryGetValue(MCPProjectContext.ExpectedArgument, out var expectedContext);
                     if (expectedContext != null && !(expectedContext is string))

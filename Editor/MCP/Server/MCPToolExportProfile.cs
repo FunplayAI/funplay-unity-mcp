@@ -8,7 +8,8 @@ namespace Funplay.Editor.MCP.Server
     internal enum MCPToolExportProfile
     {
         Core,
-        Full
+        Full,
+        Lite
     }
 
     internal static class MCPToolExportPolicy
@@ -69,6 +70,8 @@ namespace Funplay.Editor.MCP.Server
 
             switch (value.Trim().ToLowerInvariant())
             {
+                case "lite":
+                    return MCPToolExportProfile.Lite;
                 case "full":
                     return MCPToolExportProfile.Full;
                 default:
@@ -80,6 +83,8 @@ namespace Funplay.Editor.MCP.Server
         {
             switch (profile)
             {
+                case MCPToolExportProfile.Lite:
+                    return "lite";
                 case MCPToolExportProfile.Full:
                     return "full";
                 default:
@@ -101,6 +106,8 @@ namespace Funplay.Editor.MCP.Server
             if (profile == MCPToolExportProfile.Full)
                 return !fullToolsConfigured || ContainsTool(fullTools, toolName);
 
+            // Lite changes discovery, not authority. In particular an explicitly empty
+            // Core list must stay empty, even if Full contains enabled tools.
             return coreToolsConfigured
                 ? ContainsTool(coreTools, toolName)
                 : CoreTools.Contains(toolName);
@@ -122,7 +129,7 @@ namespace Funplay.Editor.MCP.Server
 
         public static string BuildDescriptionPrefix(MCPToolExportProfile profile)
         {
-            return profile == MCPToolExportProfile.Core ? "[core] " : string.Empty;
+            return profile == MCPToolExportProfile.Full ? string.Empty : "[core] ";
         }
 
         public static int GetSortRank(string toolName, MCPToolExportProfile profile)
@@ -130,7 +137,7 @@ namespace Funplay.Editor.MCP.Server
             if (string.Equals(toolName, "execute_code", StringComparison.OrdinalIgnoreCase))
                 return 10000;
 
-            if (profile == MCPToolExportProfile.Core && CoreTools.Contains(toolName))
+            if (profile != MCPToolExportProfile.Full && CoreTools.Contains(toolName))
                 return 100;
 
             return 1000;

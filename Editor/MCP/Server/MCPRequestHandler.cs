@@ -60,6 +60,8 @@ namespace Funplay.Editor.MCP.Server
                     return request.Id == null ? null : CreateErrorResponse(request.Id, -32602,
                         "PROJECT_CONTEXT_MISMATCH", _contextMetadata);
 
+                var rejected = ResolveLiteCall(ref request);
+                if (rejected != null) return rejected;
                 if (ShouldLogRequest(request.Method) && !MCPServerService.IsBoundedStatusRequest(request) && !MCPServerService.IsDurableExecutionRequest(request))
                     PluginDebugLogger.Log($"[Funplay MCP Server] Handling request: {request.Method}");
 
@@ -97,7 +99,7 @@ namespace Funplay.Editor.MCP.Server
                     ["version"] = _serverVersion
                 },
                 // Cross-client usage guidance (MCP `instructions`); see MCPServerInstructions.
-                ["instructions"] = MCPServerInstructions.Text,
+                ["instructions"] = (_toolExporter.IsLite ? MCPLiteTools.Guidance + "\n" : "") + MCPServerInstructions.Text,
                 ["funplay"] = new Dictionary<string, object>
                 {
                     ["projectIdentity"] = _projectIdentity,
@@ -130,11 +132,36 @@ namespace Funplay.Editor.MCP.Server
             };
         }
 
+        internal MCPResponse ResolveLiteCall(ref MCPRequest request)
+        {
+            if (request?.Method != "tools/call" || request.JsonRpc != "2.0" ||
+                (!string.IsNullOrEmpty(request.TransportProjectId) && request.TransportProjectId != _projectIdentity))
+                return null; // HandleRequestAsync rejects bad envelopes/identity before tool dispatch.
+            if (!_toolExporter.IsLite)
+                return request.LiteResolved ? ToolResponse(request, MCPLiteTools.Unavailable()) : null;
+            if (request.LiteResolved) return null;
+            if (request.Params == null || !request.Params.TryGetValue("name", out var raw) || !(raw is string name))
+                return CreateErrorResponse(request.Id, -32602, "Invalid params: 'name' is required");
+            request.Params.TryGetValue("arguments", out var args);
+            if (request.Params.ContainsKey("arguments") && !(args is Dictionary<string, object>))
+                return ToolResponse(request, ToolResultFormatter.Error("INVALID_PARAM"));
+            if (name == MCPLiteTools.StateName || name == MCPLiteTools.SearchName) return null;
+            if (name != MCPLiteTools.CallName) return ToolResponse(request, MCPLiteTools.Unavailable());
+            var error = MCPLiteTools.Bind(_toolExporter, args as Dictionary<string, object>, out var target, out var input);
+            if (error != null) return ToolResponse(request, error);
+            request = new MCPRequest {
+                Id = request.Id, Method = request.Method, TransportProjectId = request.TransportProjectId,
+                IsBrokerRedelivery = request.IsBrokerRedelivery, LiteResolved = true,
+                Params = new Dictionary<string, object>(request.Params) { ["name"] = target, ["arguments"] = input }
+            };
+            return null;
+        }
+
         private async Task<MCPResponse> HandleToolsCallAsync(MCPRequest request, CancellationToken ct)
         {
             try
             {
-                if (!request.Params.TryGetValue("name", out var nameObj) || !(nameObj is string toolName))
+                if (request.Params == null || !request.Params.TryGetValue("name", out var nameObj) || !(nameObj is string toolName))
                     return CreateErrorResponse(request.Id, -32602, "Invalid params: 'name' is required");
 
                 var arguments = request.Params.ContainsKey("arguments") && request.Params["arguments"] is Dictionary<string, object> args
@@ -148,18 +175,10 @@ namespace Funplay.Editor.MCP.Server
                 // in logging here; the bridge logs after marshalling the actual read.
                 if (!MCPServerService.IsBoundedStatusRequest(request) && !MCPServerService.IsDurableExecutionRequest(request))
                     PluginDebugLogger.Log($"[Funplay MCP Server] Calling tool: {toolName}");
-                var result = await _executionBridge.ExecuteToolAsync(toolName, arguments, ct, request.TransportProjectId).ConfigureAwait(false);
-
-                return new MCPResponse
-                {
-                    Id = request.Id,
-                    Result = new Dictionary<string, object>
-                    {
-                        ["content"] = BuildContentFromResult(result),
-                        ["_meta"] = new Dictionary<string, object> { ["context"] = _contextMetadata },
-                        ["isError"] = ToolResultFormatter.IsError(result)
-                    }
-                };
+                var result = toolName == MCPLiteTools.SearchName && _toolExporter.IsLite
+                    ? MCPLiteTools.Search(_toolExporter, arguments, request.TransportProjectId)
+                    : await _executionBridge.ExecuteToolAsync(toolName, arguments, ct, request.TransportProjectId).ConfigureAwait(false);
+                return ToolResponse(request, result);
             }
             catch (Exception ex)
             {
@@ -167,6 +186,17 @@ namespace Funplay.Editor.MCP.Server
                 return CreateErrorResponse(request.Id, -32603, $"Tool execution failed: {ex.Message}");
             }
         }
+
+        private MCPResponse ToolResponse(MCPRequest request, string result) => new MCPResponse
+        {
+            Id = request.Id,
+            Result = new Dictionary<string, object>
+            {
+                ["content"] = BuildContentFromResult(result),
+                ["_meta"] = new Dictionary<string, object> { ["context"] = _contextMetadata },
+                ["isError"] = ToolResultFormatter.IsError(result)
+            }
+        };
 
         private MCPResponse HandlePromptsList(MCPRequest request)
         {

@@ -134,7 +134,7 @@ Read when a supplied image defines one or more requested UI pages/states. This i
 ## Establish the comparison contract
 
 - Retain the original references at their pixel dimensions. Identify the actual game viewport, page/tab, locale, counters, scroll position and selected/disabled states. A device frame or cropped fragment is not a full viewport. Ask focused questions when references conflict or a hidden/unclear detail materially changes implementation; do not silently simplify it.
-- Follow explicit user/design dimensions, otherwise preserve an established project's CanvasScaler baseline. For a new portrait project without a baseline use the intended full design viewport; only when no design exists use 1080x2340. Do not impose 720x1560 or rescale the existing project to fit a screenshot. Reuse the project's safe-area policy without proactively adding scripts, containers or insets.
+- Follow explicit user/design dimensions, otherwise preserve an established project's CanvasScaler baseline. For a new portrait project without a baseline use the intended full design viewport; only when no design exists use 1080x2340. Do not rescale the existing project to fit a screenshot. Reuse the project's safe-area policy without proactively adding scripts, containers or insets.
 - Map each significant region to its reference-pixel bounds, asset source, prefab/node path, stacking order, text/font/material, state and fixed/flexible edges. Distinguish visible artwork from its layout rectangle and clickable area. Preserve an existing hierarchy and its bindings; fix visual discrepancies at their source.
 
 ## Reuse assets and save real UI

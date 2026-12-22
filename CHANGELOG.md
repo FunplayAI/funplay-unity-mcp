@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.8.2] - 2026-12-22
+
+### Added
+
+- Choose **MCP Server → Tool Exposure → Lite** and reconnect to discover tools on demand. Lite normally advertises only `get_editor_state`, `search_tools` and `call_tool`. It shares Core's enabled list and keeps the original tool's project checks, execution rules, retries and activity records. Core remains the default; Full retains its own selection.
+- Both exposure panels now estimate the size of visible tool definitions. On the tested default selection, Lite reduced the initial estimate from 10,985 to 344 tokens (UTF-8 bytes / 4, not a billing measurement). Search in English or Chinese and call with structured arguments or `argumentsJson`.
+- Added separate configuration targets for VS Code Insiders, standalone GitHub Copilot, Qoder IDE and CLI/App including CN editions, CodeBuddy IDE 4.x, WorkBuddy Code IDE 5+ and TRAE CLI 2. Project Skills recognize shared client directories.
+- Updated both built-in skills to 1.1.1 for Lite discovery and invocation. The UI guidance prioritizes explicit requirements, existing project baselines and design dimensions; 1080 × 2340 is only the fallback for a new portrait project without a specified size or design.
+
+### Fixed
+
+- Export typed item schemas for arrays and lists, including nested inputs, so strict clients such as Gemini can load them. Preserve literal brackets inside quoted arguments and validate values before dispatch.
+- Preserve Copilot tool restrictions on refresh, honor `CLAUDE_CONFIG_DIR`, and correct Kimi SSE and Kiro URL configuration. Shared project skill files are protected when switching clients.
+
+### Validation
+
+- Full EditMode runs in Unity 2022.3.62f3c1 and Unity 6000.3.29f1 each passed 1,187 tests with zero failures and one optional ffmpeg-dependent skip.
+- Validated both built-in skill formats and checked generated instructions across 12 distinct installation destinations.
+
+### Community
+
+- Pull requests: None.
+- GitHub issues closed: None.
+- Thanks to the users who highlighted tool-definition overhead and mobile UI defaults. Adapted the array, discovery and client configuration improvements from [Funplay Cocos MCP v0.8.0–v0.8.2](https://github.com/FunplayAI/funplay-cocos-mcp/releases).
+
 ## [0.8.1] - 2026-12-14
 
 ### Fixes and improvements

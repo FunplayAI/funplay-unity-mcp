@@ -50,15 +50,15 @@ namespace Funplay.Editor.MCP.Server
             parent.Add(label);
 
             var homePath = GetUserHomePath();
-            _targets = CreateTargets(homePath);
-            var names = _targets.Select(target => target.Name).ToList();
+            _targets = CreateTargets(homePath, GetProjectRootPath(), Application.platform, Environment.GetEnvironmentVariable);
+            var names = _targets.Select(target => target.DisplayName ?? target.Name).ToList();
 
             _selectedTargetIndex = Mathf.Clamp(_selectedTargetIndex, 0, _targets.Length - 1);
             var persistedTargetName = _settings.MCPSelectedConfigTarget;
             if (!string.IsNullOrWhiteSpace(persistedTargetName))
             {
-                var persistedIndex = names.FindIndex(name =>
-                    string.Equals(name, persistedTargetName, StringComparison.OrdinalIgnoreCase));
+                var persistedIndex = Array.FindIndex(_targets, target =>
+                    string.Equals(target.Name, persistedTargetName, StringComparison.OrdinalIgnoreCase));
                 if (persistedIndex >= 0)
                     _selectedTargetIndex = persistedIndex;
             }
@@ -74,7 +74,7 @@ namespace Funplay.Editor.MCP.Server
             dropdown.RegisterValueChangedCallback(evt =>
             {
                 _selectedTargetIndex = names.IndexOf(evt.newValue);
-                _settings.MCPSelectedConfigTarget = evt.newValue;
+                _settings.MCPSelectedConfigTarget = _targets[_selectedTargetIndex].Name;
                 _rebuildWindow?.Invoke();
             });
             row.Add(dropdown);
@@ -432,7 +432,8 @@ namespace Funplay.Editor.MCP.Server
 
             if (target.IsToml)
             {
-                foreach (Match match in Regex.Matches(content, @"(?m)^\[mcp_servers\.([^\]\s]+)\]"))
+                foreach (Match match in Regex.Matches(content,
+                    @"(?m)^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*[""']?([\w-]+)[""']?[ \t]*\]"))
                 {
                     var name = match.Groups[1].Value;
                     if (FunplayMCPServerKey.IsFunplayKey(name))
@@ -481,19 +482,33 @@ namespace Funplay.Editor.MCP.Server
             return string.IsNullOrEmpty(target.RootKey) ? "mcpServers" : target.RootKey;
         }
 
-        private MCPConfigTarget[] CreateTargets(string homePath)
+        internal static MCPConfigTarget[] CreateTargets(
+            string homePath, string projectRoot, RuntimePlatform platform, Func<string, string> environment)
         {
-            var kimiConfigPath = GetKimiConfigPath(
-                homePath,
-                GetProjectRootPath(),
-                Environment.GetEnvironmentVariable("KIMI_CODE_HOME"));
+            var workspace = FindGitRootOrSelf(projectRoot);
+            MCPConfigTarget Qoder(string name, string directory, string cliOverride = null)
+            {
+                var root = Path.Combine(homePath, directory);
+                var cli = cliOverride != null;
+                return new MCPConfigTarget
+                {
+                    Name = name,
+                    ConfigPath = cli
+                        ? Path.Combine(ConfigDirectory(environment(cliOverride), root), "settings.json")
+                        : Path.Combine(root, "mcp.json"),
+                    IncludeTypeField = cli,
+                    ActivationHint = cli
+                        ? "Restart this Qoder client. The IDE's separate mcp.json is unchanged."
+                        : "Refresh MCP servers in this IDE. CLI settings are unchanged."
+                };
+            }
 
             return new[]
             {
                 new MCPConfigTarget
                 {
                     Name = "Claude Code",
-                    ConfigPath = Path.Combine(homePath, ".claude.json"),
+                    ConfigPath = Path.Combine(ConfigDirectory(environment("CLAUDE_CONFIG_DIR"), homePath), ".claude.json"),
                     IncludeTypeField = true,
                     UseProjectScope = true
                 },
@@ -505,7 +520,8 @@ namespace Funplay.Editor.MCP.Server
                 new MCPConfigTarget
                 {
                     Name = "Kimi",
-                    ConfigPath = kimiConfigPath,
+                    DisplayName = "Kimi Code",
+                    ConfigPath = GetKimiConfigPath(homePath, projectRoot, environment("KIMI_CODE_HOME")),
                     ActivationHint = "Start a new Kimi session in this Unity project for it to take effect.",
                 },
                 new MCPConfigTarget
@@ -517,34 +533,75 @@ namespace Funplay.Editor.MCP.Server
                 new MCPConfigTarget
                 {
                     Name = "VS Code",
-                    ConfigPath = GetVSCodeConfigPath(homePath),
+                    ConfigPath = GetVSCodeConfigPath(homePath, platform, environment),
                     IncludeTypeField = true,
                     RootKey = "servers",
                     IsJsonc = true
                 },
                 new MCPConfigTarget
                 {
+                    Name = "VS Code Insiders",
+                    ConfigPath = GetVSCodeConfigPath(homePath, platform, environment, insiders: true),
+                    IncludeTypeField = true,
+                    RootKey = "servers",
+                    IsJsonc = true
+                },
+                new MCPConfigTarget
+                {
+                    Name = "GitHub Copilot",
+                    ConfigPath = Path.Combine(ConfigDirectory(environment("COPILOT_HOME"), Path.Combine(homePath, ".copilot")), "mcp-config.json"),
+                    IncludeTypeField = true,
+                    ActivationHint = "Native Copilot config, not VS Code. New entries list all exposed tools; existing tool restrictions are preserved."
+                },
+                Qoder("Qoder CLI / App", ".qoder", "QODER_CONFIG_DIR"),
+                Qoder("Qoder IDE", ".qoder"),
+                Qoder("Qoder CN IDE", ".qoder-cn"),
+                Qoder("Qoder CN CLI", ".qoder-cn", "QODERCN_CONFIG_DIR"),
+                new MCPConfigTarget
+                {
+                    Name = "CodeBuddy IDE 4.x",
+                    ConfigPath = Path.Combine(projectRoot, ".mcp.json"),
+                    IncludeTypeField = true,
+                    IsJsonc = true,
+                    ActivationHint = "Open this Unity project as the CodeBuddy 4.x workspace."
+                },
+                new MCPConfigTarget
+                {
+                    Name = "WorkBuddy Code IDE 5+",
+                    ConfigPath = Path.Combine(homePath, ".codebuddy", "mcp.json"),
+                    IncludeTypeField = true,
+                    TypeFieldValue = "streamableHttp"
+                },
+                new MCPConfigTarget
+                {
                     Name = "Trae",
-                    ConfigPath = GetTraeConfigPath(GetProjectRootPath()),
+                    DisplayName = "TRAE IDE",
+                    ConfigPath = GetTraeConfigPath(projectRoot),
                     ActivationHint = "Enable Project MCP in Trae for this Unity project, then reload its MCP servers."
+                },
+                new MCPConfigTarget
+                {
+                    Name = "TRAE CLI 2",
+                    ConfigPath = Path.Combine(workspace, ".trae", "traecli.toml"),
+                    IsToml = true,
+                    ActivationHint = "Restart TRAE CLI in the workspace: " + workspace
                 },
                 new MCPConfigTarget
                 {
                     Name = "Kiro",
                     ConfigPath = Path.Combine(homePath, ".kiro", "settings", "mcp.json"),
-                    IncludeTypeField = true,
                     RootKey = "mcpServers"
                 },
                 new MCPConfigTarget
                 {
                     Name = "Codex",
-                    ConfigPath = GetCodexConfigPath(homePath, Environment.GetEnvironmentVariable("CODEX_HOME")),
+                    ConfigPath = GetCodexConfigPath(homePath, environment("CODEX_HOME")),
                     IsToml = true,
                 },
                 new MCPConfigTarget
                 {
                     Name = "OpenCode",
-                    ConfigPath = GetOpenCodeConfigPath(),
+                    ConfigPath = GetOpenCodeConfigPath(workspace),
                     RootKey = "mcp",
                     IncludeTypeField = true,
                     TypeFieldValue = "remote",
@@ -557,10 +614,13 @@ namespace Funplay.Editor.MCP.Server
                     ConfigPath = FunplayDeepSeekHarnessPatch.GetDisplayPath(homePath),
                     IsDeepSeekHarness = true,
                 },
-                CreateAntigravityTarget(GetProjectRootPath()),
-                CreatePiTarget(GetProjectRootPath()),
+                CreateAntigravityTarget(projectRoot),
+                CreatePiTarget(projectRoot),
             };
         }
+
+        private static string ConfigDirectory(string configured, string fallback) =>
+            string.IsNullOrWhiteSpace(configured) ? fallback : configured.Trim();
 
         private void ConfigureMCPForTarget(MCPConfigTarget target)
         {
@@ -654,10 +714,6 @@ namespace Funplay.Editor.MCP.Server
 
             if (target.IsDeepSeekHarness)
                 return ConfigureDeepSeekHarnessTarget(target);
-
-            var dir = Path.GetDirectoryName(target.ConfigPath);
-            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                Directory.CreateDirectory(dir);
 
             var writtenKey = target.IsToml
                 ? ConfigureTomlTarget(target)
@@ -931,6 +987,13 @@ namespace Funplay.Editor.MCP.Server
             var desired = JObject.FromObject(entry, JsonSerializer.Create());
             var urlField = GetUrlFieldName(target.UrlFieldName);
             var newUrl = (string)desired[urlField];
+            var previous = ResolveJsonServerName(servers, target, previousServerName);
+            // A renamed project must not turn a restrictive Copilot allowlist into "*".
+            if (target.Name == "GitHub Copilot" && !string.IsNullOrEmpty(previous) && previous != serverName &&
+                FunplayMCPServerKey.IsFunplayKey(previous) && servers[serverName] == null &&
+                servers[previous] is JObject renamed && renamed[urlField]?.Type == JTokenType.String &&
+                CanUpdateEndpoint((string)renamed[urlField], newUrl))
+                servers[serverName] = renamed.DeepClone();
             if (servers.TryGetValue(serverName, out var existing))
             {
                 if (!(existing is JObject current) || current["command"] != null || current["args"] != null ||
@@ -945,17 +1008,26 @@ namespace Funplay.Editor.MCP.Server
                     throw new InvalidOperationException("The existing MCP endpoint was manually repointed or cannot be verified; file was left unchanged.");
                 var transport = current["type"]?.Type == JTokenType.String ? (string)current["type"] : null;
                 if (current["type"] != null && transport == null ||
-                    transport != null && !new[] { "http", "streamable-http", "remote", "sse", "stdio" }.Contains(transport))
+                    transport != null && !new[] { "http", "streamable-http", "streamableHttp", "remote", "sse", "stdio" }.Contains(transport))
                     throw new InvalidOperationException("The existing MCP transport needs review; file was left unchanged.");
                 var merged = (JObject)current.DeepClone();
                 foreach (var property in desired.Properties()) merged[property.Name] = property.Value.DeepClone();
-                if (!target.IncludeTypeField && transport != null && transport != "http" && transport != "streamable-http")
+                // A native Copilot allowlist may deliberately be empty. Never widen it on refresh.
+                if (target.Name == "GitHub Copilot" && current["tools"] != null)
+                    merged["tools"] = current["tools"].DeepClone();
+                if (target.Name == "Kimi" && current["transport"] != null && !IsKimiHttp(current))
+                {
+                    if (current["transport"].Type != JTokenType.String || (string)current["transport"] != "sse")
+                        throw new InvalidOperationException("Unknown Kimi transport; file was left unchanged.");
+                    merged.Remove("transport");
+                }
+                if (!target.IncludeTypeField && transport != null && transport != "http" &&
+                    !(target.IsPi && transport == "streamable-http"))
                     merged.Remove("type"); // URL-only clients must not retain an obsolete SSE/stdio selector.
                 servers[serverName] = merged;
             }
             else servers[serverName] = desired;
 
-            var previous = ResolveJsonServerName(servers, target, previousServerName);
             if (!string.IsNullOrEmpty(previous) && previous != serverName &&
                 FunplayMCPServerKey.IsFunplayKey(previous.Replace('_', '-')) &&
                 servers[previous] is JObject old && old["command"] == null &&
@@ -1017,7 +1089,12 @@ namespace Funplay.Editor.MCP.Server
             return child;
         }
 
-        internal static bool IsTargetConfigured(MCPConfigTarget target, string name, string url, string scope)
+        private static bool IsKimiHttp(JObject entry) =>
+            entry["transport"] == null ||
+            entry["transport"].Type == JTokenType.String && (string)entry["transport"] == "http";
+
+        internal static bool IsTargetConfigured(MCPConfigTarget target, string name, string url, string scope,
+            bool checkTransport = true)
         {
             try
             {
@@ -1025,10 +1102,10 @@ namespace Funplay.Editor.MCP.Server
                 if (text == null) return false;
                 if (target.IsToml)
                 {
+                    text = text.TrimStart('\uFEFF');
                     if (!TryFindTomlSection(text, name, out var start, out var end)) return false;
                     var block = text.Substring(start, end - start);
-                    if (Regex.IsMatch(block, @"(?m)^\s*(command\s*=|enabled\s*=\s*false\b)")) return false;
-                    return ConfigEntryPointsAtUrl(text, true, null, name, url);
+                    return !TomlEntryBlocked(block) && TomlUrlValue(block)?.Value == url;
                 }
                 var root = new MCPConfigJson(text, target.IsJsonc).Object;
                 var servers = GetJsonServers(root, target, scope, false);
@@ -1037,9 +1114,19 @@ namespace Funplay.Editor.MCP.Server
                 if (!(servers[actual] is JObject entry) || entry["command"] != null || entry["args"] != null ||
                     entry["enabled"]?.Value<bool>() == false || entry["disabled"]?.Value<bool>() == true)
                     return false;
-                var transport = (string)entry["type"];
-                var expectedType = string.IsNullOrEmpty(target.TypeFieldValue) ? "http" : target.TypeFieldValue;
-                if (transport != null && transport != expectedType && transport != "streamable-http") return false;
+                if (checkTransport)
+                {
+                    if (target.Name == "Kimi" && !IsKimiHttp(entry)) return false;
+                    if (entry["type"] != null && entry["type"].Type != JTokenType.String) return false;
+                    var transport = (string)entry["type"];
+                    var expectedType = string.IsNullOrEmpty(target.TypeFieldValue) ? "http" : target.TypeFieldValue;
+                    if (transport == null)
+                    {
+                        if (target.IncludeTypeField && target.Name != "WorkBuddy Code IDE 5+") return false;
+                    }
+                    else if (transport != expectedType && !(transport == "streamable-http" &&
+                        (target.IsPi || target.Name == "Qoder CLI / App" || target.Name == "Qoder CN CLI"))) return false;
+                }
                 return entry[GetUrlFieldName(target.UrlFieldName)]?.Type == JTokenType.String &&
                        string.Equals((string)entry[GetUrlFieldName(target.UrlFieldName)], url, StringComparison.Ordinal);
             }
@@ -1096,6 +1183,10 @@ namespace Funplay.Editor.MCP.Server
         /// </summary>
         internal static void TryMigrateLegacyClaudeCodeEntryOnce(ISettingsController settings)
         {
+            // Legacy auto-migration receipts predate per-profile paths and only apply to the
+            // default file. Never move an entry between arbitrary CLAUDE_CONFIG_DIR profiles.
+            if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR")))
+                return;
             if (SessionState.GetBool(ProjectScopeMigrationSessionStateKey, false))
                 return;
             SessionState.SetBool(ProjectScopeMigrationSessionStateKey, true);
@@ -1394,30 +1485,66 @@ namespace Funplay.Editor.MCP.Server
         /// <summary>Returns the entry name written.</summary>
         private string ConfigureTomlTarget(MCPConfigTarget target)
         {
-            var serverKey = ResolveServerKeyForTarget(target);
-            var tomlSection = CreateTomlSection(target, serverKey);
-            var originalContent = MCPClientConfigFile.Read(target.ConfigPath);
-            var hasBom = originalContent != null && originalContent.StartsWith("\uFEFF", StringComparison.Ordinal);
-            var content = hasBom ? originalContent.Substring(1) : originalContent ?? string.Empty;
+            var key = ResolveServerKeyForTarget(target);
+            WriteTomlConfiguration(target, key, _settings.GetLastClientConfigKey(target.Name), GetServerUrl());
+            return key;
+        }
 
-            content = RemoveSupersededTomlSection(
-                content, serverKey, _settings.GetLastClientConfigKey(target.Name));
+        // Codex and TRAE CLI share explicit [mcp_servers.name] tables. Preserve the user's
+        // options and comments; only the URL value of an owned, active HTTP entry may change.
+        internal static void WriteTomlConfiguration(MCPConfigTarget target, string key, string previous, string url)
+        {
+            var directory = Path.GetDirectoryName(target.ConfigPath);
+            if (target.Name == "TRAE CLI 2" && Directory.Exists(directory) &&
+                (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidOperationException("Symlinked .trae directory needs manual configuration.");
 
-            int startIdx;
-            int endIdx;
-            if (TryFindTomlSection(content, serverKey, out startIdx, out endIdx))
+            var original = MCPClientConfigFile.Read(target.ConfigPath);
+            var hasBom = original != null && original.StartsWith("\uFEFF", StringComparison.Ordinal);
+            var content = hasBom ? original.Substring(1) : original ?? string.Empty;
+            // Table syntax in multiline values cannot be located safely by a line-based editor.
+            if (Regex.IsMatch(content, @"(?m)^[ \t]*(?:[{}=]|mcp_servers[ \t]*[.=])") ||
+                content.Contains("\"\"\"") || content.Contains("'''"))
+                throw new InvalidOperationException("Unsupported inline or multiline TOML; file was left unchanged.");
+            // An empty parent table before explicit subtables is valid. A parent with
+            // assignments could already define the same server as an inline table.
+            var parents = Regex.Matches(content, @"(?m)^[ \t]*\[[ \t]*mcp_servers[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$");
+            var firstChild = parents.Count == 1
+                ? new Regex(@"(?m)^[ \t]*([^\s#])").Match(content, parents[0].Index + parents[0].Length) : null;
+            if (parents.Count > 1 || firstChild != null && firstChild.Success && firstChild.Groups[1].Value != "[")
+                throw new InvalidOperationException("Ambiguous MCP parent table; file was left unchanged.");
+
+            var newline = content.Contains("\r\n") ? "\r\n" : "\n";
+            content = RemoveSupersededTomlSection(content, key, previous, url);
+            if (TryFindTomlSection(content, key, out var start, out var end))
             {
-                content = content.Substring(0, startIdx) + tomlSection + content.Substring(endIdx);
+                var section = content.Substring(start, end - start);
+                var value = TomlUrlValue(section);
+                if (value == null || !CanUpdateEndpoint(value.Value, url) || TomlEntryBlocked(section))
+                    throw new InvalidOperationException("This MCP table is disabled, local, ambiguous or belongs to another endpoint; file was left unchanged.");
+                content = content.Remove(start + value.Index, value.Length).Insert(start + value.Index, url);
             }
             else
             {
-                if (content.Length > 0 && !content.EndsWith("\n"))
-                    content += "\n";
-                content += "\n" + tomlSection;
+                if (content.Length > 0)
+                {
+                    if (!content.EndsWith("\n", StringComparison.Ordinal)) content += newline;
+                    content += newline;
+                }
+                content += $"[mcp_servers.{key}]{newline}url = \"{url}\"{newline}";
             }
 
-            MCPClientConfigFile.Write(target.ConfigPath, originalContent, (hasBom ? "\uFEFF" : "") + content);
-            return serverKey;
+            MCPClientConfigFile.Write(target.ConfigPath, original, (hasBom ? "\uFEFF" : "") + content);
+        }
+
+        private static bool TomlEntryBlocked(string section) =>
+            Regex.IsMatch(section, @"(?m)^[ \t]*[""']?(?:(?:command|args)[""']?[ \t]*=|enabled[""']?[ \t]*=[ \t]*false\b|disabled[""']?[ \t]*=[ \t]*true\b)");
+
+        private static Group TomlUrlValue(string section)
+        {
+            var matches = Regex.Matches(section, @"(?m)^[ \t]*url[ \t]*=[ \t]*([""'])([^""'\r\n]*)\1[ \t]*(?:#[^\r\n]*)?\r?$");
+            return matches.Count == 1 && Regex.Matches(section, @"(?m)^[ \t]*[""']?url[""']?[ \t]*=").Count == 1
+                ? matches[0].Groups[2] : null;
         }
 
         /// <summary>
@@ -1427,7 +1554,7 @@ namespace Funplay.Editor.MCP.Server
         /// deliberately after we wrote it and is kept.
         /// </summary>
         internal static string RemoveSupersededTomlSection(
-            string content, string currentServerName, string previousServerName)
+            string content, string currentServerName, string previousServerName, string desiredUrl = null)
         {
             if (string.IsNullOrEmpty(content) ||
                 string.IsNullOrEmpty(previousServerName) ||
@@ -1443,7 +1570,11 @@ namespace Funplay.Editor.MCP.Server
                 return content;
 
             var section = content.Substring(startIdx, endIdx - startIdx);
-            if (!TomlSectionPointsAtLoopback(section))
+            var url = TomlUrlValue(section)?.Value;
+            if (url == null || !IsLoopbackUrl(url) || desiredUrl != null && !CanUpdateEndpoint(url, desiredUrl) ||
+                section.Trim().Split('\n').Length != 2 || section.Contains("#") ||
+                Regex.IsMatch(content, @"(?m)^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*[""']?" +
+                    Regex.Escape(previousServerName) + @"[""']?[ \t]*\."))
                 return content;
 
             return content.Substring(0, startIdx) + content.Substring(endIdx);
@@ -1465,37 +1596,16 @@ namespace Funplay.Editor.MCP.Server
             if (string.IsNullOrEmpty(content) || string.IsNullOrEmpty(serverName))
                 return false;
 
-            var header = "[mcp_servers." + serverName + "]";
-            var searchFrom = 0;
-            while (searchFrom <= content.Length - header.Length)
-            {
-                var idx = content.IndexOf(header, searchFrom, StringComparison.Ordinal);
-                if (idx < 0)
-                    return false;
-
-                if (idx == 0 || content[idx - 1] == '\n')
-                {
-                    startIdx = idx;
-                    break;
-                }
-
-                searchFrom = idx + 1;
-            }
-
-            if (startIdx < 0)
-                return false;
-
-            var afterHeader = startIdx + header.Length;
-            var nextSection = content.IndexOf("\n[", afterHeader, StringComparison.Ordinal);
-            endIdx = nextSection >= 0 ? nextSection + 1 : content.Length;
+            var pattern = @"(?m)^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*([""']?)" + Regex.Escape(serverName) +
+                @"\1[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$";
+            var headers = Regex.Matches(content, pattern);
+            if (headers.Count == 0) return false;
+            if (headers.Count != 1)
+                throw new InvalidOperationException("Duplicate MCP tables; file was left unchanged.");
+            startIdx = headers[0].Index;
+            var next = new Regex(@"(?m)^[ \t]*\[").Match(content, startIdx + headers[0].Length);
+            endIdx = next.Success ? next.Index : content.Length;
             return true;
-        }
-
-        private static bool TomlSectionPointsAtLoopback(string section)
-        {
-            var match = Regex.Match(section, "url\\s*=\\s*\"([^\"]*)\"");
-            // No parseable url -> no evidence the section is still the one we wrote -> keep it.
-            return match.Success && IsLoopbackUrl(match.Groups[1].Value);
         }
 
         /// <summary>Returns the entry name written, or empty when no config file was rewritten.</summary>
@@ -1594,9 +1704,8 @@ namespace Funplay.Editor.MCP.Server
                     return false;
 
                 var section = content.Substring(startIdx, endIdx - startIdx);
-                var match = Regex.Match(section, "url\\s*=\\s*\"([^\"]*)\"");
-                return match.Success &&
-                       string.Equals(match.Groups[1].Value, expectedUrl, StringComparison.OrdinalIgnoreCase);
+                return !TomlEntryBlocked(section) &&
+                       string.Equals(TomlUrlValue(section)?.Value, expectedUrl, StringComparison.Ordinal);
             }
 
             var parsed = SimpleJsonHelper.Deserialize(content) as Dictionary<string, object>;
@@ -1646,13 +1755,18 @@ namespace Funplay.Editor.MCP.Server
         }
 
         private Dictionary<string, object> CreateHttpEntry(MCPConfigTarget target)
+            => CreateHttpEntry(target, GetServerUrl());
+
+        internal static Dictionary<string, object> CreateHttpEntry(MCPConfigTarget target, string url)
         {
-            return CreateHttpEntry(
-                GetServerUrl(),
+            var entry = CreateHttpEntry(
+                url,
                 target.UrlFieldName,
                 target.IncludeTypeField,
                 target.TypeFieldValue,
                 target.IncludeEnabledField);
+            if (target.Name == "GitHub Copilot") entry["tools"] = new[] { "*" };
+            return entry;
         }
 
         internal static Dictionary<string, object> CreateHttpEntry(
@@ -1686,13 +1800,6 @@ namespace Funplay.Editor.MCP.Server
             return string.IsNullOrEmpty(urlFieldName) ? "url" : urlFieldName;
         }
 
-        private string CreateTomlSection(MCPConfigTarget target, string serverKey)
-        {
-            if (!target.IsToml)
-                return string.Empty;
-
-            return $"[mcp_servers.{serverKey}]\nurl = \"{GetServerUrl()}\"\n";
-        }
 
         /// <summary>
         /// The entry name this project wants: derived from the project directory name, never
@@ -1721,7 +1828,9 @@ namespace Funplay.Editor.MCP.Server
             return ResolveServerKey(
                 _settings.GetLastClientConfigKey(target.Name),
                 ReadFunplayEntryNames(target),
-                IsTargetConfigured(target, GetPreferredServerKey(), GetServerUrl(), GetProjectScopeKeyPath()));
+                // A matching project URL is still ours when its transport needs repair.
+                IsTargetConfigured(target, GetPreferredServerKey(), GetServerUrl(), GetProjectScopeKeyPath(),
+                    checkTransport: false));
         }
 
         private string ResolveServerKey(
@@ -1901,9 +2010,9 @@ namespace Funplay.Editor.MCP.Server
         /// layout, e.g. this repo, where the git root is the Unity project's parent); the walk is
         /// upward only, so the reverse placement would miss.
         /// </summary>
-        private static string GetOpenCodeConfigPath()
+        private static string GetOpenCodeConfigPath(string workspace)
         {
-            return Path.Combine(GetProjectScopeKeyPath(), ".opencode", "opencode.json");
+            return Path.Combine(workspace, ".opencode", "opencode.json");
         }
 
         /// <summary>
@@ -2049,40 +2158,40 @@ namespace Funplay.Editor.MCP.Server
             yield return Path.Combine(homePath, ".cache", "lm-studio", "mcp.json");
         }
 
-        private static string GetVSCodeConfigPath(string homePath) => GetVSCodeConfigPath(
-            homePath, Application.platform, Environment.GetEnvironmentVariable);
-
         internal static string GetVSCodeConfigPath(
-            string homePath, RuntimePlatform platform, Func<string, string> environment)
+            string homePath, RuntimePlatform platform, Func<string, string> environment, bool insiders = false)
         {
+            var product = insiders ? "Code - Insiders" : "Code";
             var portable = environment("VSCODE_PORTABLE");
             if (!string.IsNullOrWhiteSpace(portable))
                 return Path.Combine(portable, "user-data", "User", "mcp.json");
             var customAppData = environment("VSCODE_APPDATA");
             if (!string.IsNullOrWhiteSpace(customAppData))
-                return Path.Combine(customAppData, "Code", "User", "mcp.json");
+                return Path.Combine(customAppData, product, "User", "mcp.json");
             switch (platform)
             {
                 case RuntimePlatform.WindowsEditor:
                     var appData = environment("APPDATA");
                     return Path.Combine(string.IsNullOrWhiteSpace(appData)
-                        ? Path.Combine(homePath, "AppData", "Roaming") : appData, "Code", "User", "mcp.json");
+                        ? Path.Combine(homePath, "AppData", "Roaming") : appData, product, "User", "mcp.json");
 
                 case RuntimePlatform.OSXEditor:
-                    return Path.Combine(homePath, "Library", "Application Support", "Code", "User", "mcp.json");
+                    return Path.Combine(homePath, "Library", "Application Support", product, "User", "mcp.json");
 
                 case RuntimePlatform.LinuxEditor:
                     var xdg = environment("XDG_CONFIG_HOME");
                     return Path.Combine(string.IsNullOrWhiteSpace(xdg) ? Path.Combine(homePath, ".config") : xdg,
-                        "Code", "User", "mcp.json");
+                        product, "User", "mcp.json");
             }
 
-            return Path.Combine(homePath, ".vscode", "mcp.json");
+            return Path.Combine(homePath, insiders ? ".vscode-insiders" : ".vscode", "mcp.json");
         }
 
         internal struct MCPConfigTarget
         {
+            // Name is also the stable settings/ownership key. Never rename existing records for UI copy.
             public string Name;
+            public string DisplayName;
             public string ConfigPath;
             public string ActivationHint;
             public string RootKey;

@@ -8,7 +8,7 @@ Funplay MCP for Unity is an open-source MCP server for the Unity Editor.
 2. Open **Funplay > MCP Server**
 3. Start the server and use the built-in one-click client configuration
 4. Connect your AI client to the project-bound endpoint shown in the window (`http://127.0.0.1:<port>/mcp/project/<project-id>/`, with a per-project port unless pinned)
-5. Open **Funplay > Tool Exposure** to edit the exact tools exposed by `core` or `full`
+5. Choose Core (default), Lite or Full in **MCP Server > Tool Exposure** and reconnect. **Funplay > Tool Exposure** edits the shared Core/Lite list and the independent Full list.
 6. Use **Configure + Skills** or **Funplay > Project Skills** to install the two built-in Skills for supported coding clients (all one-click targets except LM Studio)
 7. Open **Funplay > Plugin Settings** to adjust debug logging when troubleshooting
 
@@ -28,9 +28,9 @@ Funplay MCP for Unity is an open-source MCP server for the Unity Editor.
 - HTTP JSON-RPC 2.0 MCP server compatible with Claude Code, Cursor, Kimi Code, LM Studio, Windsurf, Codex, VS Code Copilot, and other MCP clients
 - Reflection-based tool discovery via `[ToolProvider]`
 - One-click local MCP config generation for supported clients, including Kimi Code and LM Studio
-- Separate tool exposure window for editing which tools `core` and `full` expose
+- Lite normally lists only `get_editor_state`, `search_tools` and `call_tool`. Use a name or keywords to find a target, then review its name and inputs before approval. Pass `expected_context` on `call_tool`, outside the target arguments. Prefer Core when individual client-side permissions matter.
 - One-click MCP and Project Skills setup for Claude Code, Cursor, Kimi Code, VS Code / Copilot, Trae, Kiro, Codex, OpenCode, DeepSeek Harness, Antigravity and Pi
-- Project skills management for supported AI clients, with built-in `unity-mcp-workflow` and `unity-ui-composition` guidance
+- Project skills management for supported AI clients, with built-in `unity-mcp-workflow` and `unity-ui-composition` guidance. Select the exact client edition for one-click configuration, including Qoder, WorkBuddy/CodeBuddy, TRAE, VS Code/Insiders and standalone GitHub Copilot.
 - Dedicated plugin settings window with a debug logging toggle that is enabled by default
 - Persisted MCP server settings in `UserSettings/FunplayMcpSettings.json`
 - Domain reload recovery for the MCP server during Unity recompilation

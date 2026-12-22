@@ -81,17 +81,8 @@ namespace Funplay.Editor.Tools
             {
                 var toolParamAttr = param.GetCustomAttribute<ToolParamAttribute>();
 
-                var propDef = new ToolPropertyDef
-                {
-                    type = GetJsonSchemaType(param.ParameterType),
-                    description = toolParamAttr?.Description ?? InsertSpaces(param.Name)
-                };
-
-                // Add enum values for enum types
-                if (param.ParameterType.IsEnum)
-                {
-                    propDef.@enum = new List<string>(Enum.GetNames(param.ParameterType));
-                }
+                var propDef = BuildProperty(param.ParameterType);
+                propDef.description = toolParamAttr?.Description ?? InsertSpaces(param.Name);
 
                 var snakeName = ToolRegistry.ToSnakeCase(param.Name);
                 schema.properties[snakeName] = propDef;
@@ -107,20 +98,35 @@ namespace Funplay.Editor.Tools
             return schema;
         }
 
-        private static string GetJsonSchemaType(Type type)
+        private static ToolPropertyDef BuildProperty(Type type)
         {
-            // Handle nullable types
-            var underlying = Nullable.GetUnderlyingType(type);
-            if (underlying != null)
-                type = underlying;
+            type = Nullable.GetUnderlyingType(type) ?? type;
+            var element = CollectionElementType(type);
+            if (element != null)
+                return new ToolPropertyDef { type = "array", items = BuildProperty(element) };
+            return new ToolPropertyDef
+            {
+                type = ScalarSchemaType(type),
+                @enum = type.IsEnum ? new List<string>(Enum.GetNames(type)) : null
+            };
+        }
 
+        internal static Type CollectionElementType(Type type)
+        {
+            if (type.IsArray) return type.GetElementType();
+            return type.IsGenericType && type.GetGenericTypeDefinition() == typeof(List<>)
+                ? type.GetGenericArguments()[0] : null;
+        }
+
+        internal static string ScalarSchemaType(Type type)
+        {
             if (type == typeof(string)) return "string";
-            if (type == typeof(int) || type == typeof(long) || type == typeof(short)) return "integer";
+            if (type.IsEnum) return "string";
+            if (type == typeof(int) || type == typeof(long) || type == typeof(short) || type == typeof(byte) ||
+                type == typeof(uint) || type == typeof(ulong) || type == typeof(ushort) || type == typeof(sbyte))
+                return "integer";
             if (type == typeof(float) || type == typeof(double) || type == typeof(decimal)) return "number";
             if (type == typeof(bool)) return "boolean";
-            if (type.IsEnum) return "string";
-            if (type.IsArray || (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(List<>)))
-                return "array";
 
             return "string"; // Default: treat as string (will be parsed by the function)
         }

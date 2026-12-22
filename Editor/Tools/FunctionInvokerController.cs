@@ -219,6 +219,17 @@ namespace Funplay.Editor.Tools
             if (targetType == typeof(string))
                 return value;
 
+            if (ToolSchemaBuilder.CollectionElementType(targetType) != null)
+            {
+                // Preserve literal strings (including ISO dates). Never deserialize a client
+                // supplied object into an arbitrary CLR type or run a custom converter.
+                using var reader = new JsonTextReader(new System.IO.StringReader(value))
+                    { DateParseHandling = DateParseHandling.None, MaxDepth = 64 };
+                var items = JArray.Load(reader);
+                if (reader.Read()) throw new FormatException("Unexpected content after array.");
+                return ConvertCollection(items, targetType);
+            }
+
             // Handle nullable: empty or "null" -> null; otherwise unwrap and parse the underlying.
             var underlying = Nullable.GetUnderlyingType(targetType);
             if (underlying != null)
@@ -269,6 +280,43 @@ namespace Funplay.Editor.Tools
                 return ParseColor(value);
 
             return Convert.ChangeType(value, targetType, CultureInfo.InvariantCulture);
+        }
+
+        private object ConvertCollection(JArray items, Type targetType)
+        {
+            if (targetType.IsArray && targetType.GetArrayRank() != 1)
+                throw new FormatException("Use a jagged array for nested values.");
+            var element = ToolSchemaBuilder.CollectionElementType(targetType);
+            System.Collections.IList result = targetType.IsArray
+                ? Array.CreateInstance(element, items.Count)
+                : (System.Collections.IList)Activator.CreateInstance(targetType, items.Count);
+            for (var i = 0; i < items.Count; i++)
+            {
+                var value = ConvertElement(items[i], element);
+                if (targetType.IsArray) result[i] = value;
+                else result.Add(value);
+            }
+            return result;
+        }
+
+        private object ConvertElement(JToken token, Type element)
+        {
+            var underlying = Nullable.GetUnderlyingType(element);
+            if (underlying != null && token.Type == JTokenType.Null) return null;
+            if (ToolSchemaBuilder.CollectionElementType(element) != null)
+                return token is JArray children ? ConvertCollection(children, element)
+                    : throw new FormatException("Expected a nested array.");
+
+            var type = underlying ?? element;
+            var valid = ToolSchemaBuilder.ScalarSchemaType(type) switch
+            {
+                "boolean" => token.Type == JTokenType.Boolean,
+                "integer" => token.Type == JTokenType.Integer,
+                "number" => token.Type == JTokenType.Integer || token.Type == JTokenType.Float,
+                _ => token.Type == JTokenType.String
+            };
+            if (!valid) throw new FormatException("Unexpected array item type.");
+            return ConvertValue(token.Type == JTokenType.String ? (string)token : token.ToString(Formatting.None), type);
         }
 
         private Vector3 ParseVector3(string value)
@@ -327,6 +375,8 @@ namespace Funplay.Editor.Tools
         private static string DescribeExpectedFormat(Type type)
         {
             var t = Nullable.GetUnderlyingType(type) ?? type;
+            var element = ToolSchemaBuilder.CollectionElementType(t);
+            if (element != null) return $"a JSON array of {element.Name}";
             if (t == typeof(int) || t == typeof(long)) return "an integer";
             if (t == typeof(float) || t == typeof(double)) return "a number";
             if (t == typeof(bool)) return "a boolean ('true'/'false'/'1'/'0'/'yes')";

@@ -331,6 +331,168 @@ namespace Funplay.Editor.Tests
             Assert.IsFalse(File.Exists(skill));
         }
 
+        [TestCase("Qoder CLI / App", ".qoder", "settings.json", "http")]
+        [TestCase("Qoder IDE", ".qoder", "mcp.json", null)]
+        [TestCase("Qoder CN IDE", ".qoder-cn", "mcp.json", null)]
+        [TestCase("Qoder CN CLI", ".qoder-cn", "settings.json", "http")]
+        [TestCase("WorkBuddy Code IDE 5+", ".codebuddy", "mcp.json", "streamableHttp")]
+        [TestCase("CodeBuddy IDE 4.x", "game", ".mcp.json", "http")]
+        [TestCase("Kiro", ".kiro/settings", "mcp.json", null)]
+        public void OnlyTheChosenEditionIsConfigured(string name, string folder, string file, string type)
+        {
+            var targets = Editions();
+            var target = targets.Single(t => t.Name == name);
+            Assert.AreEqual(Path.Combine(sandbox, folder.Replace('/', Path.DirectorySeparatorChar), file), target.ConfigPath);
+            Configure(target);
+            var root = JObject.Parse(File.ReadAllText(target.ConfigPath));
+            var expected = new JObject { ["url"] = Url };
+            if (type != null) expected["type"] = type;
+            Assert.IsTrue(JToken.DeepEquals(expected, root["mcpServers"]["funplay-own"]));
+            CollectionAssert.AreEquivalent(new[] { target.ConfigPath }, Directory.GetFiles(sandbox, "*", SearchOption.AllDirectories));
+            foreach (var item in targets.Where(t => !t.IsLMStudio && !t.IsDeepSeekHarness))
+                Assert.AreEqual(item.Name == name, Configured(item), item.Name);
+        }
+
+        [Test]
+        public void ConfigDirectoryOverridesDoNotRedirectSiblingEditions()
+        {
+            var targets = Editions(key => key.EndsWith("_CONFIG_DIR", StringComparison.Ordinal) || key == "COPILOT_HOME"
+                ? Path.Combine(sandbox, key) : null).ToDictionary(t => t.Name);
+            void Check(string name, string directory, string file) =>
+                Assert.AreEqual(Path.Combine(sandbox, directory, file), targets[name].ConfigPath);
+            Check("Qoder CLI / App", "QODER_CONFIG_DIR", "settings.json");
+            Check("Qoder CN CLI", "QODERCN_CONFIG_DIR", "settings.json");
+            Check("Qoder IDE", ".qoder", "mcp.json");
+            Check("Qoder CN IDE", ".qoder-cn", "mcp.json");
+            Check("GitHub Copilot", "COPILOT_HOME", "mcp-config.json");
+            Check("Claude Code", "CLAUDE_CONFIG_DIR", ".claude.json");
+            Assert.IsTrue(targets["Claude Code"].UseProjectScope);
+            Assert.IsEmpty(Directory.GetFiles(sandbox, "*", SearchOption.AllDirectories));
+        }
+
+        [TestCase(RuntimePlatform.LinuxEditor)]
+        [TestCase(RuntimePlatform.OSXEditor)]
+        [TestCase(RuntimePlatform.WindowsEditor)]
+        public void VsCodeAndInsidersKeepSeparateProfilesAndJsonc(RuntimePlatform platform)
+        {
+            var targets = Editions(platform: platform);
+            var stable = targets.Single(t => t.Name == "VS Code");
+            var insiders = targets.Single(t => t.Name == "VS Code Insiders");
+            Assert.AreNotEqual(stable.ConfigPath, insiders.ConfigPath);
+            Assert.AreEqual(stable.ConfigPath.Replace(Path.Combine("Code", "User"), Path.Combine("Code - Insiders", "User")), insiders.ConfigPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(insiders.ConfigPath));
+            File.WriteAllText(insiders.ConfigPath, "{// keep\n\"servers\":{},}");
+            Configure(insiders);
+            var text = File.ReadAllText(insiders.ConfigPath);
+            StringAssert.Contains("// keep", text);
+            Assert.AreEqual(Url, (string)new MCPConfigJson(text, true).Object["servers"]["funplay-own"]["url"]);
+            Assert.IsTrue(Configured(insiders));
+            Assert.IsFalse(File.Exists(stable.ConfigPath));
+        }
+
+        [TestCase(false, false)]
+        [TestCase(true, false)]
+        [TestCase(false, true)]
+        [TestCase(true, true)]
+        public void CopilotNeverBroadensAnExistingAllowlist(bool empty, bool rename)
+        {
+            var target = Editions().Single(t => t.Name == "GitHub Copilot");
+            Assert.AreEqual(Path.Combine(sandbox, ".copilot", "mcp-config.json"), target.ConfigPath);
+            Configure(target);
+            var root = JObject.Parse(File.ReadAllText(target.ConfigPath));
+            var entry = root["mcpServers"]["funplay-own"];
+            Assert.AreEqual("http", (string)entry["type"]);
+            Assert.IsTrue(JToken.DeepEquals(new JArray("*"), entry["tools"]));
+            entry["tools"] = empty ? new JArray() : new JArray("get_scene_info");
+            entry["headers"] = new JObject { ["X-Project"] = "keep" };
+            File.WriteAllText(target.ConfigPath, root.ToString());
+            var next = rename ? "funplay-new" : "funplay-own";
+            FunplayMCPClientConfigPanel.WriteJsonConfiguration(target, next, "funplay-own",
+                FunplayMCPClientConfigPanel.CreateHttpEntry(target, Url));
+            var servers = JObject.Parse(File.ReadAllText(target.ConfigPath))["mcpServers"];
+            Assert.AreEqual(1, servers.Count());
+            Assert.IsTrue(JToken.DeepEquals(entry, servers[next]), servers.ToString());
+        }
+
+        private FunplayMCPClientConfigPanel.MCPConfigTarget[] Editions(Func<string, string> environment = null,
+            RuntimePlatform platform = RuntimePlatform.OSXEditor)
+        {
+            var project = Path.Combine(sandbox, "game");
+            Directory.CreateDirectory(project);
+            return FunplayMCPClientConfigPanel.CreateTargets(sandbox, project, platform, environment ?? (_ => null));
+        }
+
+        private static bool Configured(FunplayMCPClientConfigPanel.MCPConfigTarget target) =>
+            FunplayMCPClientConfigPanel.IsTargetConfigured(target, "funplay-own", Url, null);
+
+        private static void Configure(FunplayMCPClientConfigPanel.MCPConfigTarget target) =>
+            FunplayMCPClientConfigPanel.WriteJsonConfiguration(target, "funplay-own", null,
+                FunplayMCPClientConfigPanel.CreateHttpEntry(target, Url));
+
+        [TestCase("Kimi", "transport", "http", true)]
+        [TestCase("Kimi", "transport", "sse", false)]
+        [TestCase("Kiro", "type", "http", true)]
+        [TestCase("WorkBuddy Code IDE 5+", "type", null, true)]
+        [TestCase("WorkBuddy Code IDE 5+", "type", "sse", false)]
+        [TestCase("Qoder CN CLI", "type", "streamable-http", true)]
+        public void TransportStatusAndRepairRespectTheClient(string name, string field, string value, bool configured)
+        {
+            var target = Editions().Single(t => t.Name == name);
+            var entry = new JObject { ["url"] = Url, ["headers"] = new JObject { ["X-Project"] = "keep" } };
+            if (value != null) entry[field] = value;
+            Directory.CreateDirectory(Path.GetDirectoryName(target.ConfigPath));
+            File.WriteAllText(target.ConfigPath,
+                new JObject { ["mcpServers"] = new JObject { ["funplay-own"] = entry } }.ToString());
+            Assert.AreEqual(configured, Configured(target));
+            Assert.IsTrue(FunplayMCPClientConfigPanel.IsTargetConfigured(target, "funplay-own", Url, sandbox, checkTransport: false));
+            Configure(target);
+            var updated = JObject.Parse(File.ReadAllText(target.ConfigPath))["mcpServers"]["funplay-own"];
+            Assert.AreEqual("keep", (string)updated["headers"]["X-Project"]);
+            Assert.IsTrue(Configured(target));
+            if (name == "Kimi" && value == "sse") Assert.IsNull(updated["transport"]);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void TraeCliUsesTheWorkspaceAndUpdatesOnlyItsActiveUrl(bool nested)
+        {
+            if (nested) Directory.CreateDirectory(Path.Combine(sandbox, ".git"));
+            var targets = Editions();
+            var target = targets.Single(t => t.Name == "TRAE CLI 2");
+            var ide = targets.Single(t => t.Name == "Trae");
+            var project = Path.Combine(sandbox, "game");
+            Assert.AreEqual(Path.Combine(nested ? sandbox : project, ".trae", "traecli.toml"), target.ConfigPath);
+            Assert.AreEqual(Path.Combine(project, ".trae", "mcp.json"), ide.ConfigPath);
+            FunplayMCPClientConfigPanel.WriteTomlConfiguration(target, "funplay-own", null, Url);
+            Assert.AreEqual("[mcp_servers.funplay-own]\nurl = \"" + Url + "\"\n", File.ReadAllText(target.ConfigPath));
+            var before = "[mcp_servers]\r\n# keep\r\n[mcp_servers.other]\r\ncommand = 'keep'\r\n  [mcp_servers.'funplay-own'] # keep\r\n" +
+                "  url = '" + Url + "' # keep\r\ntimeout = 123\r\n  [mcp_servers.funplay-own.headers]\r\nexample = 'keep'\r\n";
+            File.WriteAllText(target.ConfigPath, before);
+            Assert.IsTrue(Configured(target));
+            var next = Url.Replace(":24312/", ":25144/");
+            for (var i = 0; i < 2; ++i)
+                FunplayMCPClientConfigPanel.WriteTomlConfiguration(target, "funplay-own", "funplay-own", next);
+            Assert.AreEqual(before.Replace(Url, next), File.ReadAllText(target.ConfigPath));
+            Assert.IsFalse(File.Exists(ide.ConfigPath));
+            Assert.IsFalse(Configured(target));
+        }
+
+        [TestCase("command = 'local'")]
+        [TestCase("enabled = false")]
+        [TestCase("url = 'duplicate'")]
+        [TestCase("[mcp_servers.\"funplay-own\"]")]
+        [TestCase("note = '''multiline'''")]
+        public void TraeCliKeepsAmbiguousDisabledAndLocalEntriesIntact(string extra)
+        {
+            var target = Editions().Single(t => t.Name == "TRAE CLI 2");
+            Directory.CreateDirectory(Path.GetDirectoryName(target.ConfigPath));
+            var original = "[mcp_servers.funplay-own]\nurl = '" + Url + "'\n" + extra + "\n";
+            File.WriteAllText(target.ConfigPath, original);
+            Assert.Throws<InvalidOperationException>(() =>
+                FunplayMCPClientConfigPanel.WriteTomlConfiguration(target, "funplay-own", null, Url));
+            Assert.AreEqual(original, File.ReadAllText(target.ConfigPath));
+        }
+
         private FunplayMCPClientConfigPanel.MCPConfigTarget Target(bool jsonc = false) =>
             new FunplayMCPClientConfigPanel.MCPConfigTarget { Name = "test", ConfigPath = Path.Combine(sandbox, "mcp.json"), IsJsonc = jsonc };
 

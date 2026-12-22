@@ -149,11 +149,12 @@ namespace Funplay.Editor.MCP.Server
             int pos = start + 1;
             while (pos < json.Length)
             {
-                if (json[pos] == '"' && (pos == 0 || json[pos - 1] != '\\'))
-                    return pos;
+                // Skip escaped pairs: a closing quote after an even run of backslashes is real.
+                if (json[pos] == '"') return pos;
+                if (json[pos] == '\\') pos++;
                 pos++;
             }
-            return json.Length - 1;
+            throw new FormatException("Unterminated JSON string.");
         }
 
         private static int FindValueEnd(string json, int start)
@@ -163,27 +164,18 @@ namespace Funplay.Editor.MCP.Server
 
             if (c == '"') return FindStringEnd(json, start) + 1;
 
-            if (c == '{')
+            if (c == '{' || c == '[')
             {
+                char close = c == '{' ? '}' : ']';
                 int depth = 1; int pos = start + 1;
                 while (pos < json.Length && depth > 0)
                 {
-                    if (json[pos] == '{') depth++;
-                    else if (json[pos] == '}') depth--;
+                    if (json[pos] == '"') pos = FindStringEnd(json, pos);
+                    else if (json[pos] == c) depth++;
+                    else if (json[pos] == close) depth--;
                     pos++;
                 }
-                return pos;
-            }
-
-            if (c == '[')
-            {
-                int depth = 1; int pos = start + 1;
-                while (pos < json.Length && depth > 0)
-                {
-                    if (json[pos] == '[') depth++;
-                    else if (json[pos] == ']') depth--;
-                    pos++;
-                }
+                if (depth != 0) throw new FormatException("Unterminated JSON container.");
                 return pos;
             }
 

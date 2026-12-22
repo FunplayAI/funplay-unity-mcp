@@ -8,7 +8,7 @@ using UnityEngine.UIElements;
 
 namespace Funplay.Editor.MCP.Server
 {
-    // Keep the two choices in the panel. Opening a native popup can crash the
+    // Keep the choices in the panel. Opening a native popup can crash the
     // Editor before a managed change callback (including when opened via Space).
     internal sealed class ToolProfileSelector : VisualElement
     {
@@ -28,6 +28,7 @@ namespace Funplay.Editor.MCP.Server
             row.Add(toggle);
             Add(row);
             choices.Add(ActionButton("profile-core", "Core", () => Select("core")));
+            choices.Add(ActionButton("profile-lite", "Lite", () => Select("lite")));
             choices.Add(ActionButton("profile-full", "Full", () => Select("full")));
             choices.Add(ActionButton("profile-cancel", "Cancel", () => SetOpen(false)));
             Add(choices);
@@ -82,6 +83,59 @@ namespace Funplay.Editor.MCP.Server
         }
     }
 
+    // Both windows report the active tools/list, never an unsaved checklist or the
+    // combined size of the on-demand schemas. Refresh on settings changes and
+    // when returning from another window that can enable/disable tools.
+    internal sealed class ToolExposureSummary : VisualElement
+    {
+        private readonly ISettingsController _settings;
+        private readonly Label _summary = new Label { name = "tool-exposure-summary" };
+        private readonly Label _warning = new Label {
+            name = "lite-approval-warning",
+            text = "Reconnect after switching. Find tools with search_tools. Check the target and arguments before approving call_tool: it can run scripts or change the project."
+        };
+
+        internal ToolExposureSummary(ISettingsController settings)
+        {
+            _settings = settings;
+            _summary.style.fontSize = _warning.style.fontSize = 11;
+            _summary.style.whiteSpace = _warning.style.whiteSpace = WhiteSpace.Normal;
+            _summary.style.color = new Color(0.72f, 0.78f, 0.84f);
+            _summary.tooltip = "Estimated size of visible tool definitions only. Actual token usage varies by client and model.";
+            _warning.style.color = new Color(1f, 0.8f, 0.45f);
+            _warning.style.marginTop = 2;
+            style.marginBottom = 8;
+            Add(_summary);
+            Add(_warning);
+            RegisterCallback<AttachToPanelEvent>(_ =>
+            {
+                _settings.OnSettingsChanged += Refresh;
+                Refresh();
+            });
+            RegisterCallback<DetachFromPanelEvent>(_ => _settings.OnSettingsChanged -= Refresh);
+        }
+
+        internal void Refresh()
+        {
+            var profile = MCPToolExportPolicy.Parse(_settings.MCPToolExportProfile);
+            var lite = profile == MCPToolExportProfile.Lite;
+            _warning.style.display = lite ? DisplayStyle.Flex : DisplayStyle.None;
+            try
+            {
+                var exporter = new MCPToolExporter(_settings);
+                var definitions = exporter.ExportTools();
+                var estimated = MCPToolExporter.EstimateDefinitionTokens(definitions);
+                var targets = lite ? $" · {exporter.ExportTargetTools().Count} on demand" : "";
+                _summary.text = $"Active: {profile} · {definitions.Count} definitions{targets} · ~{estimated:N0} tokens";
+            }
+            catch (Exception ex)
+            {
+                // An invalid third-party schema must not break the settings change event or prevent switching back.
+                _summary.text = $"Active: {profile} · Tool definition estimate unavailable ({ex.GetType().Name})";
+            }
+        }
+    }
+
     internal sealed class FunplayMCPToolExposurePanel
     {
         private readonly ISettingsController _settings;
@@ -106,7 +160,7 @@ namespace Funplay.Editor.MCP.Server
             toolProfileField.style.marginBottom = 0;
 
             // Gear button opening the full Tool Exposure settings window (per-tool checklist),
-            // so the row's core/full quick-switch also offers one-click access to fine-grained control.
+            // so the quick-switch also offers one-click access to fine-grained control.
             // Pre-select the currently-active profile as the list to edit (read fresh on click), so
             // switching to "full" and opening the settings edits the full list, not core.
             var settingsButton = new Button(() => FunplayToolExposureWindow.ShowWindow(_settings.MCPToolExportProfile))
@@ -141,11 +195,8 @@ namespace Funplay.Editor.MCP.Server
             row.Add(settingsButton);
             parent.Add(row);
 
-            var hint = new Label("core reduces tool-list noise for AI clients. full exposes every tool.");
-            hint.style.fontSize = 10;
-            hint.style.color = new Color(0.65f, 0.65f, 0.65f);
-            hint.style.marginBottom = 10;
-            parent.Add(hint);
+            toolProfileField.tooltip = "Core is the default. Lite offers Core tools on demand. Full starts with every tool. Reconnect your MCP client after switching.";
+            parent.Add(new ToolExposureSummary(_settings));
         }
     }
 }

@@ -116,6 +116,7 @@ namespace Funplay.Editor.MCP.Server
 
         private void OnFocus()
         {
+            rootVisualElement.Q<ToolExposureSummary>()?.Refresh();
             _projectSkillsNoticePanel?.Refresh();
             _clientConfigPanel?.RefreshStatus();
         }

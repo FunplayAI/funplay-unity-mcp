@@ -33,14 +33,17 @@ namespace Funplay.Editor.MCP.Server
         private const string CodexManagedNotice = "This section is managed by Funplay MCP for Unity. Everything between the begin and end markers is regenerated on each sync; edit outside this block.";
         private const string ClaudeManagedNotice = "This section is managed by Funplay MCP for Unity for Claude Code. Everything between the begin and end markers is regenerated on each sync; edit outside this block.";
 
+        private static readonly string[] AdditionalSkillPlatforms =
+            { "vscode", "trae", "kiro", "kimi", "qoder", "codebuddy", "trae_cli" };
         private static readonly string[] SupportedPlatforms =
-            { "codex", "claude", "cursor", "opencode", "dsh", "antigravity", "pi", "vscode", "trae", "kiro", "kimi" };
+            new[] { "codex", "claude", "cursor", "opencode", "dsh", "antigravity", "pi" }
+                .Concat(AdditionalSkillPlatforms).ToArray();
 
         private static readonly SkillDefinition[] SkillCatalog =
         {
             new SkillDefinition(
                 "unity-mcp-workflow",
-                "1.1.0",
+                "1.1.1",
                 "Unity MCP Workflow",
                 "Efficient workflow for using Unity MCP to edit, import, compile, inspect, and test Unity projects, including screenshot and Game View recording verification.",
                 true,
@@ -87,7 +90,7 @@ namespace Funplay.Editor.MCP.Server
                 }),
             new SkillDefinition(
                 "unity-ui-composition",
-                "1.1.0",
+                "1.1.1",
                 "Unity UI Composition",
                 "Build and revise Unity UI, primarily uGUI mobile page prefabs, with framework-aware routing, Sprite import safety, text effects, localization and visual verification.",
                 true,
@@ -158,9 +161,22 @@ namespace Funplay.Editor.MCP.Server
                     return "pi";
                 case "vs code":
                 case "vs code / copilot":
+                case "vs code insiders":
+                case "github copilot":
                     return "vscode";
+                case "qoder cli / app":
+                case "qoder ide":
+                case "qoder cn ide":
+                case "qoder cn cli":
+                    return "qoder";
+                case "codebuddy ide 4.x":
+                case "workbuddy code ide 5+":
+                    return "codebuddy";
                 case "trae":
+                case "trae ide":
                     return "trae";
+                case "trae cli 2":
+                    return "trae_cli";
                 case "kiro":
                     return "kiro";
                 case "kimi":
@@ -284,7 +300,10 @@ namespace Funplay.Editor.MCP.Server
             {
                 case "pi": return GetAntigravitySkillsRoot(projectRoot);
                 case "vscode": return Path.Combine(projectRoot, ".github", "skills");
+                case "qoder": return Path.Combine(projectRoot, ".qoder", "skills");
+                case "codebuddy": return Path.Combine(projectRoot, ".codebuddy", "skills");
                 case "trae": return Path.Combine(projectRoot, ".trae", "skills");
+                case "trae_cli": return Path.Combine(FunplayMCPClientConfigPanel.FindGitRootOrSelf(projectRoot), ".trae", "skills");
                 case "kiro": return Path.Combine(projectRoot, ".kiro", "skills");
                 case "kimi": return Path.Combine(projectRoot, ".kimi-code", "skills");
                 default: throw new ArgumentException("Unsupported additional skills platform.", nameof(platform));
@@ -326,16 +345,22 @@ namespace Funplay.Editor.MCP.Server
             SyncDsh(projectRoot, normalized);
             if (syncAntigravity)
                 SyncAntigravity(projectRoot, normalized);
-            foreach (var platform in new[] { "vscode", "trae", "kiro", "kimi" })
+            // TRAE IDE uses the Unity project, while CLI 2 uses the repository root.
+            // If those coincide, write once and delete only when both are disabled.
+            var destinations = AdditionalSkillPlatforms
+                .Where(id => normalized.platforms.Contains(id) || previousManifest.platforms.Contains(id))
+                .GroupBy(id => Path.GetFullPath(GetAdditionalSkillsRoot(projectRoot, id)), StringComparer.Ordinal);
+            foreach (var destination in destinations)
             {
-                var skillsRoot = GetAdditionalSkillsRoot(projectRoot, platform);
-                if (normalized.platforms.Contains(platform, StringComparer.OrdinalIgnoreCase))
+                var skillsRoot = destination.Key;
+                var platform = destination.FirstOrDefault(id => normalized.platforms.Contains(id));
+                if (platform != null)
                 {
                     Directory.CreateDirectory(skillsRoot);
                     WriteManagedSkillDirectories(skillsRoot, normalized,
                         (SkillPlatform)Enum.Parse(typeof(SkillPlatform), platform, true));
                 }
-                else if (previousManifest.platforms.Contains(platform, StringComparer.OrdinalIgnoreCase))
+                else
                     DeleteManagedSkillDirectories(skillsRoot);
             }
         }
@@ -418,7 +443,7 @@ namespace Funplay.Editor.MCP.Server
             var manifest = NormalizeManifest(new ProjectSkillsManifest { platforms = platforms.ToList() });
             foreach (var platform in manifest.platforms)
             {
-                foreach (var reference in GetExpectedReferenceFiles(projectRoot, manifest, platform))
+                foreach (var reference in GetProtectedSkillFiles(projectRoot, manifest, platform))
                 {
                     var conflict = GetReferenceConflictPath(reference.Path);
                     if (conflict != null)
@@ -436,12 +461,12 @@ namespace Funplay.Editor.MCP.Server
             var manifest = NormalizeManifest(new ProjectSkillsManifest { platforms = platforms?.ToList() });
             foreach (var platform in manifest.platforms)
             {
-                foreach (var reference in GetExpectedReferenceFiles(projectRoot, manifest, platform))
+                foreach (var reference in GetProtectedSkillFiles(projectRoot, manifest, platform))
                 {
                     var conflict = GetReferenceConflictPath(reference.Path);
                     if (conflict != null)
                         throw new InvalidOperationException(
-                            $"'{conflict}' blocks a Funplay-managed skill reference. " +
+                            $"'{conflict}' blocks a Funplay-managed skill file. " +
                             "Move or rename it before applying Project Skills; no skills files were changed.");
                 }
             }
@@ -496,7 +521,10 @@ namespace Funplay.Editor.MCP.Server
                     paths.Add(GetAntigravitySkillsRoot(projectRoot));
                     break;
                 case "vscode":
+                case "qoder":
+                case "codebuddy":
                 case "trae":
+                case "trae_cli":
                 case "kiro":
                 case "kimi":
                     paths.Add(GetAdditionalSkillsRoot(projectRoot, platformId.Trim().ToLowerInvariant()));
@@ -1008,7 +1036,10 @@ namespace Funplay.Editor.MCP.Server
                     }
                     break;
                 case "vscode":
+                case "qoder":
+                case "codebuddy":
                 case "trae":
+                case "trae_cli":
                 case "kiro":
                 case "kimi":
                     foreach (var skill in skills)
@@ -1053,11 +1084,15 @@ namespace Funplay.Editor.MCP.Server
             return primary;
         }
 
-        private static IEnumerable<ExpectedSkillVersionFile> GetExpectedReferenceFiles(
+        private static IEnumerable<ExpectedSkillVersionFile> GetProtectedSkillFiles(
             string projectRoot, ProjectSkillsManifest manifest, string platformId)
         {
             foreach (var entry in GetExpectedVersionedFilesForPlatform(projectRoot, manifest, platformId))
             {
+                // An edition may discover an existing user-owned SKILL.md even on
+                // first setup. Do not replace it just because a sibling edition is enabled.
+                if (AdditionalSkillPlatforms.Contains(platformId))
+                    yield return entry;
                 foreach (var relativePath in ProjectSkillReferences.GetForSkill(entry.SkillId).Keys)
                     yield return new ExpectedSkillVersionFile(
                         Path.Combine(Path.GetDirectoryName(entry.Path), relativePath),
@@ -1697,7 +1732,9 @@ These are original Funplay adaptations informed by the pinned Unity official plu
 
         private static string BuildUiAutomationGuidance()
         {
-            return "\n## MCP-First Unity UI Operations\n\n" + MCPServerInstructions.UiAutomationGuidance + "\n";
+            return "\n## MCP-First Unity UI Operations\n\n- " + MCPLiteTools.Guidance +
+                "\n- For example, search_tools(query=\"get_task\") then call_tool(name=\"get_task\", arguments={\"task_id\":\"<receipt>\"}). If search has no match, respect the allowlist; do not retry the hidden target directly.\n" +
+                MCPServerInstructions.UiAutomationGuidance + "\n";
         }
 
         private static string BuildReliableUiToolGuidance()
@@ -2074,7 +2111,10 @@ $@"
             Vscode,
             Trae,
             Kiro,
-            Kimi
+            Kimi,
+            Qoder,
+            CodeBuddy,
+            Trae_Cli
         }
 
         [Serializable]

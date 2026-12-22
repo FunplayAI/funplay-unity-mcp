@@ -121,6 +121,7 @@ namespace Funplay.Editor.MCP.Server
         private static string ComputeToolListHash(MCPToolExporter toolExporter)
         {
             var tools = toolExporter.ExportTools();
+            if (toolExporter.IsLite) tools.AddRange(toolExporter.ExportTargetTools());
             var names = new List<string>(tools.Count);
             foreach (var tool in tools)
             {

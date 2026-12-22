@@ -76,7 +76,7 @@ openupm add com.gamebooom.unity.mcp
     }
   ],
   "dependencies": {
-    "com.gamebooom.unity.mcp": "0.8.1"
+    "com.gamebooom.unity.mcp": "0.8.2"
   }
 }
 ```
@@ -95,7 +95,15 @@ openupm add com.gamebooom.unity.mcp
 
 默认传输仍然是进程内 Direct HTTP。如果你需要在 Unity 脚本重编译或进入 Play Mode 触发域重载时尽量保持 MCP 客户端连接，可以在 MCP Server 窗口启用 **Experimental Broker Mode**。它会用 Unity 自带 Mono 启动一个很小的本地 broker，客户端仍然连接同一个 `127.0.0.1` 端口，不需要改 MCP 配置。
 
-在 **MCP Server → Tool Exposure** 里直接展开切换 `core` / `full`（空格打开，Esc 取消）。要分别编辑两份工具列表，请打开 **Funplay → Tool Exposure**。
+在 **MCP Server → Tool Exposure** 中选择 **Core**（默认）、**Lite** 或 **Full**（空格打开，Esc 取消），切换后重连客户端。**Funplay → Tool Exposure** 中 Core 和 Lite 共用同一份工具列表，Full 单独配置。两个窗口都显示当前可见工具定义的 Token 估算（序列化 UTF-8 字节数除以 4，向上取整），不含调用结果，不代表实际计费。
+
+Lite 默认只展示 `get_editor_state`、`search_tools` 和 `call_tool`。在 Core 关闭状态读取后，Lite 也会隐藏它。后两者只是按需查询和调用的入口，不增加内置工具数量，也不会开放禁用的工具。
+
+1. 向 `search_tools` 传入 `{"query":"场景截图"}` 或 `get_task` 等精确名称，获取已启用工具的参数定义和只读提示。默认返回 3 条，`limit` 可设为 1–5。
+2. **不要给 `call_tool` 设置无条件自动批准**，它可以修改项目或运行代码。先检查实际目标与参数，例如 `{"name":"get_scene_info","arguments":{}}`。不支持嵌套对象的客户端可改用 `argumentsJson` 传 JSON 对象字符串，两者不能同时传。
+3. 先核对工程身份，`expected_context` 应放在 `call_tool` 外层参数中。原工具的任务 ID、请求键、图片返回和恢复规则不变。需要逐工具审批时请使用 Core。
+
+工具数量取决于项目配置。启用 Input System 时，标准 Core / Full 列表分别有 40 / 185 个工具；只用旧输入系统时不包含两个键盘工具。
 
 **Funplay → MCP Settings** 提供 `execute_code` 安全设置、调试日志和 **Execution Keys**。请求键使用率达到 90% 时，回执会提示剩余容量。本地管理员可确认将上限从 4096 单向扩至 16384，保留原有请求键的防重放保护。
 
@@ -105,7 +113,9 @@ openupm add com.gamebooom.unity.mcp
 
 选择目标客户端后点击 **Configure**，插件会直接帮你写入推荐的 MCP 配置项。
 
-对于 Claude Code、Cursor、Kimi Code、VS Code / Copilot、Trae、Kiro、Codex、OpenCode、DeepSeek Harness、Antigravity 和 Pi，可以点击 **Configure + Skills**，同时安装两个内置项目 skills。Pi 与 Antigravity 共用工作区的 `.agents/skills`，只关闭其中一个不会删除另一个的托管副本；其他客户端沿用现有 Skills 位置。
+支持 Skills 的客户端可以点击 **Configure + Skills**，同时安装两个内置项目技能。Pi 与 Antigravity 共用工作区的 `.agents/skills`；只关闭其中一个不会移除另一方的托管副本。
+
+请按实际使用的版本分别配置。VS Code、VS Code Insiders 和独立 GitHub Copilot 分开写入；刷新 Copilot 配置会保留已有的工具限制。Qoder IDE、Qoder CLI / App、Qoder CN IDE、Qoder CN CLI 分别写入所选客户端，共用项目 `.qoder/skills`。CodeBuddy IDE 4.x 和 WorkBuddy Code IDE 5+ 共用 `.codebuddy/skills`。TRAE IDE 使用 Unity 工程的 `.trae/mcp.json`，TRAE CLI 2 使用 Git 根目录（无仓库则为工程目录）的 `.trae/traecli.toml`。Claude Code 尊重 `CLAUDE_CONFIG_DIR`。
 
 VS Code、OpenCode 的 JSONC 更新保留注释、尾逗号及无关原文。严格 JSON 客户端不接受注释或尾逗号；两种格式都会拒绝重复键、损坏的根对象和非对象服务器容器。远程条目更新保留自定义选项；禁用、本地命令或手动改指其他地址的条目需要人工检查。JSON 写入通过临时文件及提交前的尽力式原文比较进行原子替换，不代表跨进程事务。只读、软链接配置文件保留原样并提示手动处理。仅查看面板不会修改实际客户端配置。
 
@@ -115,7 +125,7 @@ v0.7.0 保留这两个内置 skills，参考 [Unity 官方插件 0.1.8-beta](htt
 
 v0.7.1 为两个内置技能补充执行可信度指引，包括工程身份、实际帧推进、严格输入路径、验证环境清理和 Unity 原生阻塞弹窗的有限处理。连接与 Skills 问题统一显示在原有蓝色卡片中，右侧只有一个 **Reconfigure MCP + Skills** 操作；只解决其中一项不会掩盖另一项。详见[执行可信度与迁移](Documentation~/execution-trust.md)。
 
-内置 UI Skill v1.1.0 包含按需加载的“设计图到页面预制体”说明：映射独立资源、控件和状态，制作可复用的已保存页面，并在统一比例下逐区域比较真实 Unity 截图。沿用现有预制体结构、工程基准、TMP 习惯和安全区策略；图片生成不是前提，不明确的设计细节应主动澄清。不增加 MCP 工具。
+内置 UI Skill v1.1.1 包含按需加载的“设计图到页面预制体”说明：映射独立资源、控件和状态，制作可复用的已保存页面，并在统一比例下逐区域比较真实 Unity 截图。沿用现有预制体结构、工程基准、TMP 习惯和安全区策略；图片生成不是前提，不明确的设计细节应主动澄清。不增加 MCP 工具。
 
 点击重叠控件前，先用 `raycast_at_point` 核实接收者，再把它的 `object_id` 作为 `target_id` 传给 `simulate_mouse_click`。遇到 `UI_COORDINATE_MISMATCH` 应停止，不能猜测缩放比例。验证会话连续抽帧超过 8 次也能正常清理，旧会话的恢复条件见[输入验证与历史抽帧恢复](Documentation~/execution-trust.md)。
 
@@ -354,7 +364,7 @@ url = "http://127.0.0.1:<port>/mcp/project/<project-id>/"
 - 这是一个 **仅限 Editor** 的包，不会向最终构建产物添加运行时代码。
 - MCP Server 端口对**新工程**按工程派生（20000-29999 区间）；从旧版本升级的工程会保留原端口并记为 pin，手填的端口同样是 pin。MCP Server 窗口会显示端口来源与当前实际地址。客户端配置里的条目名按**工程目录名**命名（例如 `funplay-love-town`，只保留 ASCII 字母数字），多个工程不再互相覆盖同一个 `funplay` 条目。两个工程目录名相同时会解析出同一个条目名，此时后配置的那个会**自动追加工程哈希**，既不会覆盖对方，也不需要用户去开任何开关。
 - 本地 MCP Server 配置保存在 `UserSettings/FunplayMcpSettings.json`。
-- v0.8.1 默认 `core` 精选 40 个工具，覆盖结构化检查与修改、UI 巡检和创建、可恢复的编译准备、统一任务查询、视觉证据、输入和日志。短任务可一次返回结果，`get_task` 支持有限等待、状态变化后返回和退避提示；`execute_code` 保留为项目特定逻辑的兜底，并支持持久化任务回执与结果分页。`full` 保留全部 185 个工具，包括原有状态、编译与 Play 接口，以及配置、预览管理和专项诊断。已有自定义暴露列表不会被覆盖，可用 `get_tool_capabilities` 区分“已实现”和“已暴露”。升级后若 Project Skills 提示有更新，可在窗口内更新已安装的内置技能。
+- v0.8.2 默认 `core` 精选 40 个工具，覆盖结构化检查与修改、UI 巡检和创建、可恢复的编译准备、统一任务查询、视觉证据、输入和日志。短任务可一次返回结果，`get_task` 支持有限等待、状态变化后返回和退避提示；`execute_code` 保留为项目特定逻辑的兜底，并支持持久化任务回执与结果分页。`full` 保留全部 185 个工具，包括原有状态、编译与 Play 接口，以及配置、预览管理和专项诊断。已有自定义暴露列表不会被覆盖，可用 `get_tool_capabilities` 区分“已实现”和“已暴露”。升级后若 Project Skills 提示有更新，可在窗口内更新已安装的内置技能。
 - `execute_code` safety checks 和更严格的文件系统 guard 现在可在 **Funplay > MCP Settings** 设置默认值，默认开启；它会阻止明显破坏性片段、宽泛的 `System.IO` 写入、原始文件流、绝对路径、用户/系统目录路径和 `../` 穿越路径，但它不是完整沙箱。客户端仍可在单次调用中用可选 `safety_checks` 参数显式覆盖。
 - 插件 debug 日志默认关闭，也可在 **Funplay > MCP Settings** 中开启；Warning 和 Error 始终会输出到 Unity Console。
 - 所有已暴露的 MCP 工具都会直接执行，不再提供额外的 approval 开关。
@@ -378,7 +388,7 @@ url = "http://127.0.0.1:<port>/mcp/project/<project-id>/"
 - **Resources 与 Prompts** — 暴露实时项目上下文、场景/选择/错误资源、资源模板，以及常见 Unity 工作流的可复用 MCP Prompt
 - **输入模拟 + 截图验证** — 在 Play Mode 中模拟键盘/鼠标，再用 Game View / Scene View 截图验证结果。v0.7.2 支持跨真实游戏帧的鼠标/单指连续拖动、有限等待与任务清理；详见[时序和输入后端限制](Documentation~/execution-trust.md#continuous-dragging-and-single-touch-gestures)。
 - **内置更新** — 直接在 Unity 菜单中检查更新，并根据安装方式自动重新拉取 Git 包或导入最新 `unitypackage`
-- **一键客户端配置** — 直接在 Unity 窗口里为 Claude Code、Cursor、Kimi、LM Studio、VS Code、Kiro、Trae、Codex、OpenCode、DeepSeek Harness、Antigravity 等客户端生成 MCP 配置
+- **一键客户端配置** — 直接在 Unity 窗口里为 Claude Code、Cursor、Kimi、LM Studio、VS Code / Insiders、GitHub Copilot、Qoder、CodeBuddy、WorkBuddy、Kiro、TRAE IDE / CLI、Codex、OpenCode、DeepSeek Harness、Antigravity 等客户端生成 MCP 配置
 - **工具暴露控制** — 编辑 `core` 和 `full` 各自暴露的具体工具
 - **项目 Skills 管理器** — 为支持的 AI 客户端配置项目级 skills，包含内置的 `unity-mcp-workflow` 与 `unity-ui-composition` 指引
 - **插件设置** — 排查 MCP 连接或工具执行问题时，可开关详细 debug 日志
@@ -442,7 +452,7 @@ Coplay 信息来源：[CoplayDev/unity-mcp](https://github.com/CoplayDev/unity-m
 | 协议 / License | MIT 开源 | Unity Terms of Service，私有 |
 | 部署 | Editor 内嵌 HTTP MCP server，纯本地 | Editor + 原生 Relay 子进程 + Unity Cloud 后端 |
 | 计费 | 免费，用户自带 AI 客户端 | Credits 点数制（Unity Dashboard）|
-| 工具暴露 | 185 工具 / 43 模块，`core` (40) / `full` profile | ~15 个 MCP 工具（多数为 `Manage*` 大粒度族）|
+| 工具暴露 | 185 工具 / 43 模块，`lite` (3) / `core` (40) / `full` profile | ~15 个 MCP 工具（多数为 `Manage*` 大粒度族）|
 | 通用逃生口 | `execute_code` — Roslyn 优先内存编译、`IFunplayCommand` + Undo、无沙箱（客户端层审批）| `RunCommand` — 命名空间黑名单沙箱 |
 | Play Mode 验证 | 完整闭环：进入 / 模拟输入 / 截图 / 读日志 / 退出 | 仅进入/退出，无输入模拟 |
 | 资产生成器 | 不内建（通过 `execute_code` 组合外部 API）| 内建 Image / Mesh / PBR / Sound / Animation 五类生成器 |
@@ -477,7 +487,7 @@ Prompt 名称和参数名必须匹配 `[a-z][a-z0-9_-]{0,63}`。`prompts/get` �
 
 ## 内置工具
 
-v0.8.1 提供 **185 个工具函数**，覆盖 43 个模块，默认暴露其中 40 个高频工具。
+v0.8.2 提供 **185 个工具函数**，覆盖 43 个模块，默认暴露其中 40 个高频工具。
 
 项目特定的 `execute_code` 会先记录任务再执行。每次逻辑操作使用唯一 `request_key`，丢失响应时通过 `get_task(kind=execution)` 找回；序列化失败或网络超时不代表写入被回滚。大型 JSON 结果通过带 SHA256 的条目/文本分页读取，不应靠重复执行恢复数据。升级后请同步更新内置 Project Skills。
 

@@ -29,5 +29,6 @@ namespace Funplay.Editor.Api.Models
         public string description;
         public string @default;
         public List<string> @enum;
+        public ToolPropertyDef items;
     }
 }

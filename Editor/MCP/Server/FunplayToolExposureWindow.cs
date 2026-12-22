@@ -18,7 +18,7 @@ namespace Funplay.Editor.MCP.Server
 {
     internal class FunplayToolExposureWindow : EditorWindow
     {
-        private static readonly List<string> ProfileChoices = new List<string> { "core", "full" };
+        private static readonly List<string> ProfileChoices = new List<string> { "core", "lite", "full" };
 
         private ISettingsController _settingsController;
         private MCPServerService _mcpServer;
@@ -30,7 +30,7 @@ namespace Funplay.Editor.MCP.Server
         private readonly Dictionary<string, string> _toolCategories = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Toggle> _toolToggles = new Dictionary<string, Toggle>(StringComparer.OrdinalIgnoreCase);
         private HashSet<string> _editingTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        private string _editingProfile = "core";
+        private string _editingProfile;
 
         [MenuItem("Funplay/Tool Exposure")]
         public static void ShowWindow()
@@ -51,13 +51,14 @@ namespace Funplay.Editor.MCP.Server
             window.minSize = new Vector2(460, 560);
             if (!string.IsNullOrEmpty(editProfile) && ProfileChoices.Contains(editProfile))
             {
-                window._editingProfile = editProfile;
                 // If the UI is already built (an existing window is being reused), reflect the change
                 // now - selecting a different profile reloads the tool list.
                 // A freshly-created window whose CreateGUI hasn't run yet has a null field and will
                 // read _editingProfile when BuildUI runs.
                 if (window._editProfileField != null)
                     window._editProfileField.Select(editProfile);
+                else
+                    window._editingProfile = editProfile;
             }
             window.Show();
         }
@@ -75,8 +76,14 @@ namespace Funplay.Editor.MCP.Server
                 return;
             }
 
+            _settingsController.OnSettingsChanged -= RefreshStatus;
             _settingsController.OnSettingsChanged += RefreshStatus;
             BuildUI();
+        }
+
+        private void OnFocus()
+        {
+            rootVisualElement.Q<ToolExposureSummary>()?.Refresh();
         }
 
         private void OnDestroy()
@@ -102,12 +109,13 @@ namespace Funplay.Editor.MCP.Server
             title.style.marginBottom = 4;
             rootVisualElement.Add(title);
 
-            var hint = new Label("Edit exactly which tools each MCP profile exposes. Choose the active profile from the MCP Server window. Saving changes restarts the running server automatically.");
+            var hint = new Label("Switch profiles in MCP Server. Saving restarts the running server; reconnect your client to refresh its tool list.");
             hint.style.fontSize = 11;
             hint.style.color = new Color(0.65f, 0.65f, 0.65f);
             hint.style.whiteSpace = WhiteSpace.Normal;
             hint.style.marginBottom = 10;
             rootVisualElement.Add(hint);
+            rootVisualElement.Add(new ToolExposureSummary(_settingsController));
 
             LoadAllTools();
 
@@ -115,9 +123,15 @@ namespace Funplay.Editor.MCP.Server
             _editingProfile = ProfileChoices.Contains(_editingProfile) ? _editingProfile : activeProfile;
             _editProfileField = new ToolProfileSelector("Edit Tool List", _editingProfile, profile =>
             {
+                // Lite and Core are two views of one permission list. Switching
+                // between them should not discard pending edits or reset the scroll.
+                var changeList = (profile == "full") != (_editingProfile == "full");
                 _editingProfile = profile;
-                LoadEditingTools();
-                RebuildToolList();
+                if (changeList)
+                {
+                    LoadEditingTools();
+                    RebuildToolList();
+                }
                 RefreshStatus();
             });
             _editProfileField.style.marginBottom = 8;
@@ -146,6 +160,7 @@ namespace Funplay.Editor.MCP.Server
 
             _statusLabel = new Label();
             _statusLabel.style.fontSize = 11;
+            _statusLabel.style.whiteSpace = WhiteSpace.Normal;
             _statusLabel.style.marginBottom = 6;
             rootVisualElement.Add(_statusLabel);
 
@@ -386,7 +401,7 @@ namespace Funplay.Editor.MCP.Server
             if (_editProfileField != null)
                 _editProfileField.SetValueWithoutNotify(_editingProfile);
 
-            var selectedCount = _editingTools?.Count ?? 0;
+            var selectedCount = _allToolNames.Count(name => _editingTools.Contains(name));
             var totalCount = _allToolNames?.Count ?? 0;
             var source = IsEditingProfileConfigured() ? "custom" : "default";
 
@@ -395,17 +410,20 @@ namespace Funplay.Editor.MCP.Server
                 var serverState = _mcpServer != null && _mcpServer.IsRunning
                     ? $"Server running on http://127.0.0.1:{_mcpServer.Port}/"
                     : "Server stopped";
-                _statusLabel.text = $"Active: {activeProfile} | Editing {_editingProfile}: {selectedCount}/{totalCount} tools ({source}) | {serverState}";
-                _statusLabel.style.color = activeProfile == "core"
+                var list = _editingProfile == "full" ? "Full" : "Core + Lite";
+                _statusLabel.text = $"Editing {list}: {selectedCount}/{totalCount} tools ({source}) · {serverState}";
+                _statusLabel.style.color = activeProfile != "full"
                     ? new Color(0.55f, 0.85f, 0.55f)
                     : new Color(0.55f, 0.75f, 1f);
             }
 
             if (_descriptionLabel != null)
             {
-                _descriptionLabel.text = string.Equals(_editingProfile, "core", StringComparison.OrdinalIgnoreCase)
-                    ? "core defaults to the focused Unity workflow tool set. Select tools below and click Save to override that list."
-                    : "full defaults to every registered MCP tool. Select tools below and click Save to make full expose only that custom list.";
+                _descriptionLabel.text = _editingProfile == "full"
+                    ? "Full defaults to all tools. Save and Use Default affect only Full."
+                    : "Core exposes the selected tools directly. Lite makes them available on demand. Save and Use Default affect both profiles.";
+                if (_editingProfile == "lite" && activeProfile != "lite")
+                    _descriptionLabel.text += " In Lite, check the target and arguments before approving call_tool.";
             }
         }
 

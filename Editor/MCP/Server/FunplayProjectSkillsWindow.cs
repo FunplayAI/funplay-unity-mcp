@@ -102,7 +102,15 @@ namespace Funplay.Editor.MCP.Server
             var section = CreateSection();
             section.Add(CreateSectionHeader("Current Platform"));
 
-            _platformTargets = new[] { "Claude Code", "Cursor", "Kimi", "VS Code", "Trae", "Kiro", "Codex", "OpenCode", "DeepSeek Harness", "Antigravity", "Pi" };
+            // Persist the same edition keys as one-click configuration, even where
+            // multiple editions use a shared skills directory or a newer display name.
+            var targets = FunplayMCPClientConfigPanel.CreateTargets(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), GetProjectRootPath(),
+                    Application.platform, Environment.GetEnvironmentVariable)
+                .Where(target => ProjectSkillsManager.GetPlatformIdForConfigTarget(target.Name) != null)
+                .ToArray();
+            _platformTargets = targets.Select(target => target.Name).ToArray();
+            var labels = targets.Select(target => target.DisplayName ?? target.Name).ToList();
             _selectedTargetIndex = Mathf.Clamp(_selectedTargetIndex, 0, _platformTargets.Length - 1);
             var persistedTargetName = _settingsController.MCPSelectedConfigTarget;
             if (!string.IsNullOrWhiteSpace(persistedTargetName))
@@ -112,12 +120,12 @@ namespace Funplay.Editor.MCP.Server
                     _selectedTargetIndex = persistedIndex;
             }
 
-            _platformDropdown = new PopupField<string>(new List<string>(_platformTargets), _selectedTargetIndex);
+            _platformDropdown = new PopupField<string>(labels, _selectedTargetIndex);
             _platformDropdown.style.marginBottom = 6;
             _platformDropdown.RegisterValueChangedCallback(evt =>
             {
-                _selectedTargetIndex = Array.IndexOf(_platformTargets, evt.newValue);
-                _settingsController.MCPSelectedConfigTarget = evt.newValue;
+                _selectedTargetIndex = labels.IndexOf(evt.newValue);
+                _settingsController.MCPSelectedConfigTarget = _platformTargets[_selectedTargetIndex];
                 BuildUI();
             });
             section.Add(_platformDropdown);
@@ -133,6 +141,14 @@ namespace Funplay.Editor.MCP.Server
             _enableCurrentPlatformToggle.SetEnabled(currentPlatformSupported);
             _enableCurrentPlatformToggle.style.marginBottom = 4;
             section.Add(_enableCurrentPlatformToggle);
+
+            var sharedWith = targets
+                .Where(target => target.Name != _platformTargets[_selectedTargetIndex] &&
+                                 ProjectSkillsManager.GetPlatformIdForConfigTarget(target.Name) == currentPlatformId)
+                .Select(target => target.DisplayName ?? target.Name).ToArray();
+            if (sharedWith.Length > 0)
+                section.Add(CreateHint("This Skills setting is shared with " + string.Join(", ", sharedWith) +
+                    ". MCP connections are configured separately.", new Color(0.75f, 0.75f, 0.75f)));
 
             if (!currentPlatformSupported)
             {
@@ -464,7 +480,7 @@ namespace Funplay.Editor.MCP.Server
                 return "Unknown";
 
             var idx = Mathf.Clamp(_selectedTargetIndex, 0, _platformTargets.Length - 1);
-            return _platformTargets[idx];
+            return _platformDropdown?.value ?? _platformTargets[idx];
         }
 
         private void RefreshGeneratedFiles(

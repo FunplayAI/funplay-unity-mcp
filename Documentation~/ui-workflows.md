@@ -17,7 +17,7 @@ skills share this routing policy across all supported client targets.
 
 ## From design images to editable page prefabs
 
-Built-in `unity-ui-composition` v1.1.0 routes design-image tasks to its managed
+Built-in `unity-ui-composition` v1.1.1 routes design-image tasks to its managed
 `references/unity-ui-composition/image-to-prefab.md`. It adapts the useful Cocos v0.7.3
 workflow to Unity rather than adding another tool or inlining a long procedure into every task:
 
