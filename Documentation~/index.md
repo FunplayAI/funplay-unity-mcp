@@ -21,6 +21,7 @@ Funplay MCP for Unity is an open-source MCP server for the Unity Editor.
 
 - 185 built-in tool functions across 43 modules, with 40 high-frequency tools in default Core
 - [Execution trust and verification](execution-trust.md): scoped project identity, actual frame/input evidence, owned cleanup, reference protection and checkpoint reuse
+- [Rolling execution keys](execution-trust.md#rolling-execution-keys): a full window accepts new operations automatically. Use the current prefix for a new operation and the complete original key for recovery.
 - Asynchronous `record_game_view` video recording in the default `core` tool set: start, query status, or stop a silent Game View MP4, with automatic duration limits and domain-reload finalization (macOS/Windows Editor, Play Mode required)
 - Structured `{success, message, data}` JSON returns with stable `instanceId` fields so agents can chain `by_id` lookups
 - `IFunplayCommand` template for `execute_code` with auto-Undo, structured logs, and a returned changelog of created/modified/destroyed objects

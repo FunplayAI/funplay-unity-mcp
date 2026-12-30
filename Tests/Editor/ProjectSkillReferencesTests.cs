@@ -40,6 +40,11 @@ namespace Funplay.Editor.Tests
             foreach (var file in files)
             {
                 var entry = File.ReadAllText(file.Path);
+                if (file.SkillId == "unity-mcp-workflow")
+                {
+                    StringAssert.Contains("request_key_prefix", entry);
+                    StringAssert.Contains("EXECUTION_RECEIPT_EXPIRED", entry);
+                }
                 var references = ProjectSkillReferences.GetForSkill(file.SkillId);
                 var links = Regex.Matches(entry, @"\]\((references/[^)]+)\)")
                     .Cast<Match>().Select(match => match.Groups[1].Value).Distinct().ToArray();
@@ -272,7 +277,7 @@ namespace Funplay.Editor.Tests
             foreach (var file in Current(platform).Files)
             {
                 File.WriteAllText(file.Path, File.ReadAllText(file.Path)
-                    .Replace("unity-mcp-workflow@1.1.1", "unity-mcp-workflow@1.0.11")
+                    .Replace("unity-mcp-workflow@1.1.2", "unity-mcp-workflow@1.0.11")
                     .Replace("unity-ui-composition@1.1.1", "unity-ui-composition@1.0.12"));
                 foreach (var relative in ProjectSkillReferences.GetForSkill(file.SkillId).Keys)
                     File.Delete(Path.Combine(Path.GetDirectoryName(file.Path), relative));

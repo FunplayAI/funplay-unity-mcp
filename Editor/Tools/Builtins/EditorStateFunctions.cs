@@ -34,6 +34,7 @@ namespace Funplay.Editor.Tools.Builtins
                 timeSinceStartup = EditorApplication.timeSinceStartup,
                 unityVersion = Application.unityVersion,
                 context = Funplay.Editor.MCP.Server.MCPProjectContext.Current,
+                request_key_prefix = Funplay.Editor.State.ExecutionJobService.Store?.RequestKeyPrefix,
                 readiness = Funplay.Editor.State.EditorOperationService.CurrentEditor(),
                 player = Funplay.Editor.State.PlayerLoopWitness.Snapshot()
             });

@@ -91,21 +91,37 @@ pages. Summary integrity status distinguishes verified bytes from a hash not che
 read; missing/changed payloads are not trusted or silently regenerated.
 
 Snapshots live under `Library/FunplayMcp/Executions`, with a 32 MiB payload quota, 128 receipt
-records, 24-hour retention and 4096 protected keyed receipts/tombstones by default. Admission/result
-writes and explicit cleanup maintain retention; reads never expire/delete files. Old owned
-payloads can be evicted but retry tombstones remain, so an expired receipt cannot execute
-again accidentally. Capacity exhaustion fails closed. Corrupt/unwritable journals block new
-admission; a readable in-memory failure receipt discloses that it is no longer durable.
+records and 24-hour result retention. Writes and explicit cleanup maintain retention; reads
+never expire/delete files. Result retention is independent of retry protection.
 
-Check `get_tool_capabilities(query="execute_code")` → `runtime.key_capacity`, or the execution
-receipt with `include_diagnostics=true`. At 90% usage, ordinary receipts also include
-`key_capacity` with a warning and remaining count. At the limit a **new** key returns
-`EXECUTION_KEY_CAPACITY` with `executed=false` and no job. Existing keys are checked first.
-The local project operator can confirm a one-way increase to 16384 in **Funplay → MCP
-Settings → Execution Keys** while idle. This updates the guarded journal, not the tool
-profile. It preserves receipts, payloads and expired-key protection. Larger journals cost
-more to write; older plugin versions may refuse them. The 8 MiB journal limit remains.
-Do not bypass capacity with unkeyed retries, cleanup, automatic forget or journal deletion.
+### Rolling execution keys
+
+The most recent 4,096 keyed admissions form a rolling window (16,384 for previously
+expanded projects). It is normal for the window to be full. New keys advance it without
+operator action. Duplicates, conflicting calls, unkeyed work and status reads do not rotate it.
+Check **Funplay → MCP Settings → Execution Keys**, `get_tool_capabilities(query="execute_code")`
+→ `runtime.key_capacity`, or a receipt with `include_diagnostics=true` for the mode, recent
+occupancy (`used`, `limit`), cumulative rotations (`rolled`) and older bindings (`archived`).
+
+- For a **new** operation concatenate `get_editor_state`'s `data.request_key_prefix` and a
+  unique suffix (128 characters total max). For example, if the prefix is `fp1:7:`, use
+  `fp1:7:profile-3d7c`. A recent execution receipt also supplies the current prefix.
+  The `fp1:` namespace is reserved. Do not generate or hard-code the generation.
+- Keep the **entire original key** and task ID. Never substitute a new prefix on retry.
+  Retained bindings are checked before the current generation. Once a generation starts
+  leaving the window it is closed to new admissions; old keys cannot silently become
+  fresh operations. `EXECUTION_RECEIPT_EXPIRED` does not mean the original code never ran.
+  Read back its effects before deciding whether any new work is necessary.
+- Plain strings are supported, including pre-upgrade keys. Since their hash cannot reveal
+  age, their exact bindings remain in a separate on-disk index that grows with use. Keys
+  for unknown outcomes are also protected beyond the window. Use the generation prefix
+  for automatic reclamation of ordinary expired keys.
+
+Large or generation-aware journals use schema v2. A terminal v1 journal is read in place;
+migration is automatic on a qualifying keyed admission. Key blocks are written and verified
+before the journal references them. Keep `journal.json` and its `keys.*.json` files together;
+older versions cannot interpret v2. A broken index closes admission. Restore verified files
+rather than deleting history, switching to unkeyed retries or using `forget` to work around an error.
 
 Explicit `execute_code(action=cancel, task_id=...)` can cancel before user code starts. It
 cannot interrupt a synchronous call; `EXECUTION_NOT_INTERRUPTIBLE` never claims a stop or
@@ -121,7 +137,8 @@ does not establish the cause of a timeout.
 `execute_code(action=cleanup, task_id=...)` removes only a terminal owned unchanged result.
 It never rolls back project edits or forgets retry protection. Changed cached files are
 preserved with `cleanup_pending`. Full-only `action=forget, confirm_forget=true` deliberately
-removes the key's retry protection; it is operator management, never automatic recovery.
+removes a specific binding; it cannot reopen a retired generation. It is operator
+management, never automatic recovery.
 `get_task` requires exposure of itself and the originating execution tool, including custom
 lists; it cannot cancel/clean/forget through a read. Optional `include_diagnostics=true` on
 execution/input returns bounded stage/type/sanitized method identities, not raw file paths,
@@ -170,7 +187,7 @@ accidental worker-side call returns `EXECUTION_IMPORT_WORKER` without touching t
 This matters even if the worker never receives an MCP request: merely constructing a store
 runs abandoned-job recovery against the same project Library.
 
-The schema-v1 journal can now contain an optional root `last_writer` stamp. It records the
+Both journal versions can contain an optional root `last_writer` stamp. It records the
 writer's PID, process start time (UTC Unix milliseconds, if available), Editor session and
 domain epoch. `get_task(kind=execution, include_diagnostics=true)` can report
 `journal_last_writer`, the last snapshot this store loaded or verified. On persistence
@@ -234,9 +251,9 @@ without replay; an ambiguous command outcome remains ambiguous. A successful mer
 `adopted_external_journal=true`, `evicted_receipts` and `commands_replayed=0`.
 
 After a merge, the oldest terminal receipt metadata may be evicted to stay within 128 records.
-Recovery does not delete result files or retire keys. A union exceeding the confirmed key limit
-or the tracked result/journal size limits stays blocked. The key cap deliberately fails closed
-rather than allowing an expired key to execute again. Missing or invalid journals, another
+Recovery never deletes result files. A merged history that exceeds the recent window rolls
+with the same retry protection. The 8 MiB journal limit and tracked result limit still
+apply. Missing or invalid journals or referenced key blocks, another
 detected rewrite during the guarded write, or unresolved I/O also remain blocked. A failed
 recovery does not promote the candidate in memory. This is not a cross-process transaction
 or a promise to undo a write that reached disk before an error.

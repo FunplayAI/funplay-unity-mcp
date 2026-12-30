@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.8.3] - 2026-12-30
+
+### Fixed
+
+- A full execution history no longer blocks new work. The most recent 4,096 keyed operations roll forward automatically, or 16,384 for projects that previously expanded the limit. No cleanup, manual expansion or journal reset is required.
+- Duplicate requests still resolve to the original task while its receipt exists. An expired key cannot silently start the operation again. Recovery protects uncertain outcomes and reconciles snapshots across a rollover without counting it twice.
+
+### Upgrade notes
+
+- Refresh the built-in Unity MCP Workflow skill (1.1.2). For a new `execute_code` operation, append a unique suffix to `get_editor_state`'s `data.request_key_prefix`. For a lost response, use `get_task` with the original full key or task ID. Never change the prefix to retry.
+- MCP Settings now shows a rolling window instead of a remaining quota. Plain keys remain supported and retain a growing historical index. Generation-prefixed keys let the plugin reclaim ordinary expired entries automatically.
+- Existing journals migrate automatically. Keep `journal.json` and its `keys.*.json` files together: older plugin versions cannot read the new v2 format. See [rolling execution keys](https://github.com/FunplayAI/funplay-unity-mcp/blob/v0.8.3/Documentation~/execution-trust.md#rolling-execution-keys).
+
+### Validation
+
+- Verified 8,300 consecutive admissions and a mixed history of 66,647 keys, including legacy keys and unknown outcomes. Tested migration from a full v1 journal and recovery after restarting Unity through a real MCP client.
+- All 376 execution, recovery, task and skill checks passed in both Unity 2022.3.62f3c1 and Unity 6000.3.29f1.
+- Known issue: optional video frame extraction with FFmpeg 9.0 rejects the legacy `-vsync` option. Reproduced on unmodified v0.8.2; the native Unity decoder is unaffected.
+
+### Community
+
+- Pull requests: None.
+- GitHub issues closed: None.
+- Thanks to the users who reported that cleanup did not restore execution capacity.
+
 ## [0.8.2] - 2026-12-22
 
 ### Added

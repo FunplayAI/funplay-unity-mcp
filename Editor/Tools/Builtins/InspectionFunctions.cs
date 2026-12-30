@@ -134,7 +134,7 @@ namespace Funplay.Editor.Tools.Builtins
                             cancellation = "before_user_code_only", timeout = "cooperative_preparation_budget_not_forced_execution_stop",
                             result_max_bytes = ToolResultSerializer.MaxBytes, inline_max_bytes = State.ExecutionJobStore.InlineBytes,
                             page_max_bytes = State.ExecutionJobStore.PageBytes, snapshot_ttl_hours = 24, snapshot_quota_bytes = State.ExecutionJobStore.MaxStoredBytes,
-                            max_receipts = State.ExecutionJobStore.MaxRecords, max_protected_keys = (int?)keyCapacity?["limit"],
+                            max_receipts = State.ExecutionJobStore.MaxRecords, key_window_size = (int?)keyCapacity?["limit"],
                             key_capacity = keyCapacity,
                             journal_available = State.ExecutionJobService.JournalAvailable } : null,
                     role = name == "execute_code" ? "fallback" : "structured"

@@ -158,50 +158,55 @@ namespace Funplay.Editor.Tests
             File.WriteAllText(Path.Combine(root, "journal.json"), ExecutionJson.Serialize(fixture));
             store = new ExecutionJobStore(root, () => clock);
         }
-        [Test] public void ProtectedKeyCapacityFailsClosedWithoutForgettingEarlierExecutions()
+        [TestCase(4096, null)]
+        [TestCase(16384, 16384)]
+        public void FullLegacyJournalRollsOnAdmissionWithoutLosingRetryProtection(int limit, int? expanded)
         {
-            SeedKeys(ExecutionJobStore.DefaultKeyLimit); Assert.IsNull(store.Error);
-            Assert.AreEqual("EXECUTION_KEY_CAPACITY", Code(store.Admit(ExecutionJobStore.Hash("new"), "fresh", "execute_code", 300, context, out _, out _)));
-            Assert.AreEqual("EXECUTION_RECEIPT_EXPIRED", Code(store.Admit(ExecutionJobStore.Hash("same"), "key0", "execute_code", 300, context, out _, out _)));
-        }
-        [Test] public void ConfirmedExpansionPreservesReceiptsAndTombstonesAcrossRestart()
-        {
-            SeedKeys(4095);
-            Assert.AreEqual(1, (int)store.KeyCapacity["remaining"]);
-            Assert.AreEqual("EXECUTION_KEY_CAPACITY_LOW", (string)store.KeyCapacity["warning"]);
-            var old = Admit("last");
-            Assert.AreEqual("EXECUTION_STILL_RUNNING", store.ExpandKeyLimit(4096, true));
-            Complete(old);
-            Assert.AreEqual("EXECUTION_KEY_CAPACITY", (string)store.Read(old.job_id, null)["data"]["key_capacity"]["warning"]);
-            var path = Path.Combine(root, "journal.json");
-            string original = File.ReadAllText(path);
-            var denied = JObject.FromObject(store.Admit(ExecutionJobStore.Hash("same"), "first-extra", "execute_code", 300, context, out var none, out bool existing));
-            Assert.IsNull(none); Assert.IsFalse(existing);
-            Assert.IsFalse((bool)denied["data"]["executed"]); Assert.IsNull(denied["data"]["task_id"]);
-            Assert.AreEqual("CONFIRM_KEY_EXPANSION_REQUIRED", store.ExpandKeyLimit(4096, false));
-            Assert.AreEqual(original, File.ReadAllText(path));
-            Assert.IsNull(store.ExpandKeyLimit(4096, true));
-            Assert.AreEqual("INVALID_KEY_EXPANSION", store.ExpandKeyLimit(4096, true));
-            Assert.AreEqual(4096, (int)store.KeyCapacity["used"]);
-            Complete(Admit("first-extra"));
-            store = new ExecutionJobStore(root, () => clock);
+            SeedKeys(limit, expanded);
             Assert.IsNull(store.Error);
-            Assert.AreEqual(4097, (int)store.KeyCapacity["used"]);
-            Assert.AreEqual(16384, (int)store.KeyCapacity["limit"]);
-            Assert.AreEqual(old.job_id, Admit("last").job_id);
-            Assert.AreEqual("sha256_verified", (string)store.Read(null, "last")["data"]["result"]["integrity_status"]);
+            var path = Path.Combine(root, "journal.json");
+            var before = File.ReadAllBytes(path);
+            Assert.AreEqual("rolling", (string)store.KeyCapacity["mode"]);
+            Assert.AreEqual(limit, (int)store.KeyCapacity["used"]);
+            Assert.IsNull(store.KeyCapacity["warning"]);
+            Assert.IsNull(store.KeyCapacity["remaining"]);
+            Assert.AreEqual("EXECUTION_RECEIPT_EXPIRED", Code(store.Admit(ExecutionJobStore.Hash("same"), "key0", "execute_code", 300, context, out _, out _)));
+            CollectionAssert.AreEqual(before, File.ReadAllBytes(path), "Reads and retries must not migrate a v1 journal.");
+            var first = Admit("new"); Complete(first);
+            Assert.AreEqual(first.job_id, Admit("new").job_id);
+            Assert.AreEqual(1, (int)store.KeyCapacity["rolled"]);
+            Assert.AreEqual(1, (int)store.KeyCapacity["archived"]);
+            Assert.IsNull(store.Read(first.job_id, null)["data"]["key_capacity"]);
+            Assert.AreEqual(limit, (int)store.Read(first.job_id, null, diagnostics: true)["data"]["key_capacity"]["limit"]);
+            Assert.Less(new FileInfo(path).Length, before.Length / 10);
+            var migrated = JObject.Parse(File.ReadAllText(path));
+            Assert.AreEqual(2, (int)migrated["schema_version"]);
+            Assert.Less(migrated["keys"].Count(), ExecutionKeyWindow.PageSize);
+            store = new ExecutionJobStore(root, () => clock);
+            Assert.IsNull(store.Error); Assert.AreEqual(limit, (int)store.KeyCapacity["used"]);
+            Assert.AreEqual(first.job_id, Admit("new").job_id);
+            Assert.AreEqual("sha256_verified", (string)store.Read(null, "new")["data"]["result"]["integrity_status"]);
             Assert.AreEqual("EXECUTION_RECEIPT_EXPIRED", Code(store.Admit(ExecutionJobStore.Hash("same"), "key0", "execute_code", 300, context, out _, out _)));
             Assert.AreEqual("EXECUTION_REQUEST_KEY_CONFLICT", Code(store.Admit(ExecutionJobStore.Hash("different"), "key0", "execute_code", 300, context, out _, out _)));
+            Assert.AreEqual("EXECUTION_RECEIPT_EXPIRED", (string)store.Read(null, "key" + (limit - 1))["code"]);
+            Assert.AreNotEqual(first.job_id, Admit("next").job_id);
+            Assert.AreEqual(2, (int)store.KeyCapacity["rolled"]);
         }
-        [Test] public void ExpandedKeyCapacityIsBoundedAndRefusesNewKeysWithoutSideEffects()
+
+        [Test] public void NearFullIsNotAWarningAndRejectedCallsDoNotAdvanceTheWindow()
         {
-            SeedKeys(16383, 16384); Assert.IsNull(store.Error);
-            var last = Admit("last"); Complete(last);
-            store = new ExecutionJobStore(root, () => clock);
-            Assert.AreEqual(0, (int)store.KeyCapacity["remaining"]);
-            Assert.IsFalse((bool)store.KeyCapacity["expansion_available"]);
-            Assert.AreEqual("EXECUTION_KEY_CAPACITY", Code(store.Admit(ExecutionJobStore.Hash("new"), "beyond", "execute_code", 300, context, out var none, out _)));
-            Assert.IsNull(none); Assert.AreEqual(last.job_id, Admit("last").job_id);
+            SeedKeys(4095);
+            Assert.IsNull(store.KeyCapacity["warning"]);
+            var job = Admit("last");
+            Assert.IsNull(store.Read(job.job_id, null)["data"]["key_capacity"]);
+            Assert.AreEqual("EXECUTION_JOB_ACTIVE", Code(store.Admit(ExecutionJobStore.Hash("new"), "next", "execute_code", 300, context, out _, out _)));
+            Assert.AreEqual(0, (int)store.KeyCapacity["rolled"]);
+            Assert.IsNull(store.Cancel(job.job_id));
+            var unkeyed = Admit();
+            Assert.AreEqual(0, (int)store.KeyCapacity["rolled"]);
+            Assert.IsNull(store.Cancel(unkeyed.job_id));
+            Assert.AreEqual(job.job_id, Admit("last").job_id);
+            Assert.AreEqual(0, (int)store.KeyCapacity["rolled"]);
         }
         [TestCase(4097, null)]
         [TestCase(16385, 16384)]
@@ -210,18 +215,18 @@ namespace Funplay.Editor.Tests
         {
             SeedKeys(count, expanded);
             Assert.IsNotNull(store.Error);
-            Assert.AreEqual("EXECUTION_JOURNAL_UNAVAILABLE", store.ExpandKeyLimit(4096, true));
+            Assert.AreEqual("EXECUTION_JOURNAL_UNAVAILABLE", Code(store.Admit(ExecutionJobStore.Hash("new"), "next", "execute_code", 300, context, out _, out _)));
         }
-        [Test] public void ExpansionNeverOverwritesAConcurrentChange()
+        [Test] public void MigrationNeverOverwritesAConcurrentChange()
         {
-            var job = Admit("preserved"); Complete(job);
+            SeedKeys(4096);
             string path = Path.Combine(root, "journal.json");
             var changed = File.ReadAllText(path) + " ";
             File.WriteAllText(path, changed);
-            Assert.AreEqual("EXECUTION_JOURNAL_UNAVAILABLE", store.ExpandKeyLimit(4096, true));
+            Assert.AreEqual("EXECUTION_JOURNAL_UNAVAILABLE", Code(store.Admit(ExecutionJobStore.Hash("new"), "next", "execute_code", 300, context, out _, out _)));
             Assert.AreEqual(changed, File.ReadAllText(path));
-            Assert.AreEqual(4096, (int)store.KeyCapacity["limit"]);
-            Assert.AreEqual(job.job_id, store.Find(null, "preserved").job_id);
+            Assert.AreEqual(0, Directory.GetFiles(root, "keys.*.json").Length);
+            Assert.IsNull(store.ActiveId);
         }
         [Test] public void CorruptJournalFailsClosedWithoutStartingNewWork()
         {

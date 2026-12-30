@@ -76,7 +76,7 @@ openupm add com.gamebooom.unity.mcp
     }
   ],
   "dependencies": {
-    "com.gamebooom.unity.mcp": "0.8.2"
+    "com.gamebooom.unity.mcp": "0.8.3"
   }
 }
 ```
@@ -105,7 +105,7 @@ Lite 默认只展示 `get_editor_state`、`search_tools` 和 `call_tool`。在 C
 
 工具数量取决于项目配置。启用 Input System 时，标准 Core / Full 列表分别有 40 / 185 个工具；只用旧输入系统时不包含两个键盘工具。
 
-**Funplay → MCP Settings** 提供 `execute_code` 安全设置、调试日志和 **Execution Keys**。请求键使用率达到 90% 时，回执会提示剩余容量。本地管理员可确认将上限从 4096 单向扩至 16384，保留原有请求键的防重放保护。
+**Funplay → MCP Settings → Execution Keys** 显示自动滚动的近期窗口（默认 4,096 条，已扩容的项目保留 16,384 条）。窗口满了仍能执行新任务，无需清理或扩容。新操作优先用 `get_editor_state` 返回的 `data.request_key_prefix` 拼接唯一后缀；恢复时必须保留完整原键。旧版普通键仍可用，会保留额外的历史索引。见[滚动窗口与升级说明](Documentation~/execution-trust.md#rolling-execution-keys)。
 
 ### 3. 配置 AI 客户端
 
@@ -364,7 +364,7 @@ url = "http://127.0.0.1:<port>/mcp/project/<project-id>/"
 - 这是一个 **仅限 Editor** 的包，不会向最终构建产物添加运行时代码。
 - MCP Server 端口对**新工程**按工程派生（20000-29999 区间）；从旧版本升级的工程会保留原端口并记为 pin，手填的端口同样是 pin。MCP Server 窗口会显示端口来源与当前实际地址。客户端配置里的条目名按**工程目录名**命名（例如 `funplay-love-town`，只保留 ASCII 字母数字），多个工程不再互相覆盖同一个 `funplay` 条目。两个工程目录名相同时会解析出同一个条目名，此时后配置的那个会**自动追加工程哈希**，既不会覆盖对方，也不需要用户去开任何开关。
 - 本地 MCP Server 配置保存在 `UserSettings/FunplayMcpSettings.json`。
-- v0.8.2 默认 `core` 精选 40 个工具，覆盖结构化检查与修改、UI 巡检和创建、可恢复的编译准备、统一任务查询、视觉证据、输入和日志。短任务可一次返回结果，`get_task` 支持有限等待、状态变化后返回和退避提示；`execute_code` 保留为项目特定逻辑的兜底，并支持持久化任务回执与结果分页。`full` 保留全部 185 个工具，包括原有状态、编译与 Play 接口，以及配置、预览管理和专项诊断。已有自定义暴露列表不会被覆盖，可用 `get_tool_capabilities` 区分“已实现”和“已暴露”。升级后若 Project Skills 提示有更新，可在窗口内更新已安装的内置技能。
+- v0.8.3 默认 `core` 精选 40 个工具，覆盖结构化检查与修改、UI 巡检和创建、可恢复的编译准备、统一任务查询、视觉证据、输入和日志。短任务可一次返回结果，`get_task` 支持有限等待、状态变化后返回和退避提示；`execute_code` 保留为项目特定逻辑的兜底，并支持持久化任务回执与结果分页。`full` 保留全部 185 个工具，包括原有状态、编译与 Play 接口，以及配置、预览管理和专项诊断。已有自定义暴露列表不会被覆盖，可用 `get_tool_capabilities` 区分“已实现”和“已暴露”。升级后若 Project Skills 提示有更新，可在窗口内更新已安装的内置技能。
 - `execute_code` safety checks 和更严格的文件系统 guard 现在可在 **Funplay > MCP Settings** 设置默认值，默认开启；它会阻止明显破坏性片段、宽泛的 `System.IO` 写入、原始文件流、绝对路径、用户/系统目录路径和 `../` 穿越路径，但它不是完整沙箱。客户端仍可在单次调用中用可选 `safety_checks` 参数显式覆盖。
 - 插件 debug 日志默认关闭，也可在 **Funplay > MCP Settings** 中开启；Warning 和 Error 始终会输出到 Unity Console。
 - 所有已暴露的 MCP 工具都会直接执行，不再提供额外的 approval 开关。
@@ -487,7 +487,7 @@ Prompt 名称和参数名必须匹配 `[a-z][a-z0-9_-]{0,63}`。`prompts/get` �
 
 ## 内置工具
 
-v0.8.2 提供 **185 个工具函数**，覆盖 43 个模块，默认暴露其中 40 个高频工具。
+v0.8.3 提供 **185 个工具函数**，覆盖 43 个模块，默认暴露其中 40 个高频工具。
 
 项目特定的 `execute_code` 会先记录任务再执行。每次逻辑操作使用唯一 `request_key`，丢失响应时通过 `get_task(kind=execution)` 找回；序列化失败或网络超时不代表写入被回滚。大型 JSON 结果通过带 SHA256 的条目/文本分页读取，不应靠重复执行恢复数据。升级后请同步更新内置 Project Skills。
 

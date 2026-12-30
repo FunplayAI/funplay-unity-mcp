@@ -168,7 +168,14 @@ namespace Funplay.Editor.Tests
 
         [UnityTest] public IEnumerator ReceiptsPrecedeExecutionAndRepeatedKeysDoNotReplayTheWrite()
         {
-            string key = Guid.NewGuid().ToString("N"), counter = "OwnedExecutionCounter_" + key;
+            var editor = ExecutionJson.Object(EditorStateFunctions.GetEditorState());
+            var prefix = (string)editor["data"]["request_key_prefix"];
+            Assert.IsNotEmpty(prefix);
+            var caps = ExecutionJson.Object(InspectionFunctions.GetToolCapabilities("execute_code"));
+            var runtime = caps["data"]["tools"].Single(t => (string)t["name"] == "execute_code")["runtime"];
+            Assert.AreEqual("rolling", (string)runtime["key_capacity"]["mode"]);
+            Assert.AreEqual(prefix, (string)runtime["key_capacity"]["request_key_prefix"]);
+            string key = prefix + Guid.NewGuid().ToString("N"), counter = "OwnedExecutionCounter_" + key;
             var code = Code(counter);
             var first = ScriptExecutionFunctions.ExecuteCode(code, skip_refresh: true, request_key: key, wait_seconds: 0);
             Assert.IsTrue(first.IsCompleted); string id = Track(first.Result);
@@ -180,6 +187,9 @@ namespace Funplay.Editor.Tests
             Assert.AreEqual(1, SessionState.GetInt(counter, 0));
             var third = ScriptExecutionFunctions.ExecuteCode(code, skip_refresh: true, request_key: key, wait_seconds: 0);
             Assert.AreEqual(id, (string)((JObject)third.Result)["data"]["job_id"]);
+            var read = TaskStatusService.Query(null, "execution", key, null, 0, 100);
+            Assert.AreEqual(id, (string)read["data"]["job_id"]);
+            Assert.AreEqual(ExecutionJobService.Store.RequestKeyPrefix, (string)read["data"]["request_key_prefix"]);
             var conflict = JObject.FromObject(ScriptExecutionFunctions.ExecuteCode(Code(counter, "43"), skip_refresh: true, request_key: key, wait_seconds: 0).Result);
             Assert.AreEqual("EXECUTION_REQUEST_KEY_CONFLICT", (string)conflict["code"]); Assert.AreEqual(1, SessionState.GetInt(counter, 0));
             SessionState.EraseInt(counter);

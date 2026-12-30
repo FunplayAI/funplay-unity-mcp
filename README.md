@@ -76,7 +76,7 @@ Or add the scoped registry manually in `Packages/manifest.json`:
     }
   ],
   "dependencies": {
-    "com.gamebooom.unity.mcp": "0.8.2"
+    "com.gamebooom.unity.mcp": "0.8.3"
   }
 }
 ```
@@ -105,7 +105,7 @@ Lite normally advertises just `get_editor_state`, `search_tools` and `call_tool`
 
 Tool counts depend on the project. With the Input System enabled, the standard Core/Full lists have 40/185 tools. Legacy-only projects omit the two keyboard tools.
 
-Open **Funplay → MCP Settings** for `execute_code` safety, logging and **Execution Keys**. At 90% usage receipts warn of low capacity. A local operator can confirm a one-way increase from 4096 to 16384 without dropping protected keys.
+**Funplay → MCP Settings → Execution Keys** shows the rolling window (4,096 recent keys, or 16,384 for previously expanded projects). A full window accepts new tasks automatically. For new operations use `get_editor_state`'s `data.request_key_prefix` plus a unique suffix. Recover with the **original** key. Plain keys still work and require a persistent historical index. See [rolling keys and upgrades](Documentation~/execution-trust.md#rolling-execution-keys).
 
 ### 3. Configure Your AI Client
 
@@ -486,7 +486,7 @@ Names and argument names must match `[a-z][a-z0-9_-]{0,63}`. Required, unknown, 
 
 ## Built-in Tools
 
-Version 0.8.2 includes **185 tool functions** across 43 modules, with 40 high-frequency tools exposed by default. See [execution trust and verification](Documentation~/execution-trust.md) for journal compatibility/recovery, recoverable execution tasks, bounded JSON snapshots, identity migration, strict input, owned cleanup, reference preservation and evidence reuse.
+Version 0.8.3 includes **185 tool functions** across 43 modules, with 40 high-frequency tools exposed by default. See [execution trust and verification](Documentation~/execution-trust.md) for journal compatibility/recovery, recoverable execution tasks, bounded JSON snapshots, identity migration, strict input, owned cleanup, reference preservation and evidence reuse.
 
 Project-specific `execute_code` calls now journal a task before running. Use a unique `request_key` and recover lost responses through `get_task(kind=execution)`; serialization failures and transport timeouts do not mean a write was rolled back. Large JSON results use hashed item/text pages instead of truncation or re-execution. Update the built-in Project Skills after upgrading.
 

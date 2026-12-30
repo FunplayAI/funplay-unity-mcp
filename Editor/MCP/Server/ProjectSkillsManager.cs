@@ -43,7 +43,7 @@ namespace Funplay.Editor.MCP.Server
         {
             new SkillDefinition(
                 "unity-mcp-workflow",
-                "1.1.1",
+                "1.1.2",
                 "Unity MCP Workflow",
                 "Efficient workflow for using Unity MCP to edit, import, compile, inspect, and test Unity projects, including screenshot and Game View recording verification.",
                 true,
@@ -1521,6 +1521,8 @@ For package setup, unresolved types or version-dependent APIs, read [Project com
 
 For identity guards, recoverable execution tasks/results, strict input, PlayerLoop stalls, owned cleanup, serialized-reference protection and hash-validated continuation, read [Execution trust and faithful verification](references/unity-mcp-workflow/execution-trust.md). Keep compile, resource, input, render and application acceptance separate.
 
+For a new `execute_code` operation, use `get_editor_state`'s `data.request_key_prefix` (or the prefix from a recent execution receipt) plus a unique suffix. Keep the complete original `request_key` (128 characters max) and task ID. For lost replies query `get_task(kind=execution)`; on `EXECUTION_RECEIPT_EXPIRED` verify the actual effect. Never change the prefix to retry.
+
 ";
         }
 
@@ -1862,7 +1864,7 @@ curl -sS -m 1 -X POST http://127.0.0.1:$PORT/mcp \
   -d '{""jsonrpc"":""2.0"",""id"":1,""method"":""tools/list""}'
 ```
 
-For multi-line `execute_code` calls over curl, generate JSON with a real encoder instead of hand-escaping C#:
+For multi-line `execute_code` calls over curl, generate JSON with a real encoder instead of hand-escaping C#: Set FUNPLAY_REQUEST_KEY once to the complete key for this logical operation.
 
 ```bash
 node - <<'NODE'
@@ -1878,11 +1880,13 @@ public class InspectSomething
     }
 }
 `;
+const request_key = process.env.FUNPLAY_REQUEST_KEY;
+if (!request_key) throw new Error(""Missing FUNPLAY_REQUEST_KEY"");
 const payload = {
   jsonrpc: ""2.0"",
   id: 1,
   method: ""tools/call"",
-  params: { name: ""execute_code"", arguments: { code } }
+  params: { name: ""execute_code"", arguments: { code, request_key } }
 };
 process.stdout.write(JSON.stringify(payload));
 NODE

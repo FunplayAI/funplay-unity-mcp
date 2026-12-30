@@ -32,12 +32,20 @@ namespace Funplay.Editor.State
     [Serializable] internal sealed class ExecutionKeyRecord
     {
         public string key_hash, request_hash, job_id, source_tool, instance_id;
+        // Bare keys (including every v1 key) have no generation. They must never
+        // become admissible again just because their receipt left the window.
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public long generation;
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public bool outcome_unknown;
     }
     [Serializable] internal sealed class ExecutionJournal
     {
         public int schema_version = 1;
         public List<ExecutionJobRecord> jobs = new List<ExecutionJobRecord>();
         public List<ExecutionKeyRecord> keys = new List<ExecutionKeyRecord>();
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public ExecutionKeyWindow key_window;
         // Missing in v1 journals until a local operator explicitly expands this project.
         [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
         public int? key_limit;
@@ -59,6 +67,7 @@ namespace Funplay.Editor.State
         private readonly Action<string, string> replaceFile;
         private readonly EditorJournalWriter writer;
         private ExecutionJournal journal;
+        private HashSet<string> committedBlocks = new HashSet<string>();
         private bool journalLoaded;
         private string persistedHash, attemptedHash, legacyText, failedLoadHash;
         internal JObject JournalDiagnostic { get; private set; }
@@ -77,11 +86,17 @@ namespace Funplay.Editor.State
             {
                 Directory.CreateDirectory(this.root);
                 var bytes = ExecutionAtomicFile.ReadIfPresent(journalPath);
-                if (bytes == null) journal = new ExecutionJournal();
+                if (bytes == null)
+                {
+                    if (Directory.EnumerateFiles(this.root, "keys.*.json").Any())
+                        throw ExecutionAtomicFile.InvalidData("FILE_MISSING", "The execution key journal is missing.");
+                    journal = new ExecutionJournal();
+                }
                 else
                 {
                     failedLoadHash = HashBytes(bytes);
                     journal = ParseJournal(bytes, out legacyText);
+                    committedBlocks = BlockDigests(journal);
                     persistedHash = failedLoadHash;
                     failedLoadHash = null;
                 }
@@ -96,7 +111,7 @@ namespace Funplay.Editor.State
         internal static string HashBytes(byte[] bytes)
         { using (var sha = SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant(); }
         private static bool Id(string id) => Guid.TryParseExact(id, "N", out _);
-        private static bool Digest(string value) => value?.Length == 64 && value.All(c => "0123456789abcdef".Contains(c));
+        internal static bool Digest(string value) => value?.Length == 64 && value.All(c => "0123456789abcdef".Contains(c));
         private static bool Source(string value) => value == "execute_code" || value == "replay_execute_code";
         private string PayloadPath(string id)
         { if (!Id(id)) throw new ArgumentException("INVALID_EXECUTION_ID"); return Path.Combine(root, id + ".result.json"); }
@@ -116,17 +131,22 @@ namespace Funplay.Editor.State
                 job.execution_status = returned ? "returned" : mayHaveRun ? "outcome_unknown" : "not_executed";
                 job.executed = returned || job.executed == true ? job.executed : mayHaveRun ? (bool?)null : false;
                 job.error_code = "EXECUTION_INTERRUPTED"; job.phase = "recovered_without_replay";
+                if (mayHaveRun) ExecutionKeyWindow.PinUnknown(value, job.job_id);
                 job.result_success = false; job.finished_ms = now(); changed = true;
             }
             return changed;
         }
 
-        private static ExecutionJournal ParseJournal(byte[] bytes, out string legacy)
+        private ExecutionJournal ParseJournal(byte[] bytes, out string legacy)
         {
             var text = new UTF8Encoding(false, true).GetString(bytes);
             var token = ExecutionJson.Parse(text.TrimStart('\ufeff'));
-            if (token["schema_version"]?.Type != JTokenType.Integer || token.Value<int>("schema_version") != 1)
+            if (token["schema_version"]?.Type != JTokenType.Integer)
                 throw new InvalidDataException("Unsupported execution journal schema.");
+            int schema = token.Value<int>("schema_version");
+            if ((schema != 1 && schema != 2) || (schema == 1 && token["key_window"] != null) ||
+                (schema == 2 && !(token["key_window"] is JObject)))
+                throw ExecutionKeyWindow.InvalidWindow();
             bool wrapped = NormalizeList(token, "jobs", "ExecutionJobRecord") | NormalizeList(token, "keys", "ExecutionKeyRecord");
             if (token["key_limit"] != null && (token["key_limit"].Type != JTokenType.Integer ||
                 token.Value<int>("key_limit") != ExpandedKeyLimit))
@@ -134,7 +154,8 @@ namespace Funplay.Editor.State
             var lastWriter = EditorJournalWriter.ReadOptional(token["last_writer"]);
             token.Remove("last_writer");
             var value = token.ToObject<ExecutionJournal>(ExecutionJson.Serializer());
-            if (value == null || value.schema_version != 1 || value.jobs == null || value.keys == null ||
+            if (value == null || value.schema_version != schema || (value.key_window != null) != (schema == 2) ||
+                value.jobs == null || value.keys == null ||
                 value.jobs.Count > MaxRecords || value.keys.Count > value.KeyLimit ||
                 value.key_limit != (int?)token["key_limit"] ||
                 value.jobs.Any(x => x == null || !Id(x.job_id) || x.context == null || !Digest(x.context.project_id) ||
@@ -148,7 +169,20 @@ namespace Funplay.Editor.State
                 value.jobs.Select(x => x.job_id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != value.jobs.Count ||
                 value.keys.Select(x => x.key_hash).Distinct().Count() != value.keys.Count)
                 throw new InvalidDataException("Invalid execution journal; nothing was replayed");
-            ValidateKeyLinks(value.jobs.ToDictionary(x => x.job_id, StringComparer.OrdinalIgnoreCase), value.keys);
+            value.key_window?.Load(root, value);
+            if (ExecutionKeyWindow.Used(value) > value.KeyLimit ||
+                (schema == 2 && value.keys.Count >= ExecutionKeyWindow.PageSize))
+                throw ExecutionKeyWindow.InvalidWindow();
+            var records = ExecutionKeyWindow.Protected(value).ToList();
+            if (records.Any(x => x == null || !Id(x.job_id) || !Digest(x.key_hash) || !Digest(x.request_hash) ||
+                    !Source(x.source_tool) || x.generation < 0 || x.generation > (value.key_window?.generation ?? 0)) ||
+                records.Select(x => x.key_hash).Distinct().Count() != records.Count ||
+                records.Select(x => x.job_id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != records.Count)
+                throw ExecutionKeyWindow.InvalidWindow();
+            ValidateKeyLinks(value.jobs.ToDictionary(x => x.job_id, StringComparer.OrdinalIgnoreCase), records);
+            if (schema == 1)
+                foreach (var job in value.jobs.Where(x => x.status == "outcome_unknown" && x.key_hash != null))
+                    ExecutionKeyWindow.PinUnknown(value, job.job_id);
             value.last_writer = lastWriter;
             legacy = wrapped ? text : null;
             return value;
@@ -185,7 +219,7 @@ namespace Funplay.Editor.State
         {
             // Hash once per lookup, not once per retained tombstone.
             string hash = Hash(key);
-            return journal.keys.FirstOrDefault(x => x.key_hash == hash);
+            return ExecutionKeyWindow.Find(journal, hash);
         }
         internal ExecutionJobRecord Find(string id, string key = null)
         {
@@ -196,6 +230,11 @@ namespace Funplay.Editor.State
             }
         }
         internal string ActiveId { get { lock (gate) return journal.jobs.FirstOrDefault(x => !x.Terminal)?.job_id; } }
+        internal string RequestKeyPrefix
+        {
+            get { lock (gate) return Error == null ? ExecutionKeyWindow.Prefix(journal) : null; }
+        }
+
         internal JObject KeyCapacity
         {
             get
@@ -203,51 +242,23 @@ namespace Funplay.Editor.State
                 lock (gate)
                 {
                     if (!journalLoaded) return null;
-                    int used = journal.keys.Count, limit = journal.KeyLimit;
-                    var capacity = new JObject { ["used"] = used, ["limit"] = limit, ["remaining"] = limit - used,
-                        ["expansion_available"] = limit < ExpandedKeyLimit && Error == null };
-                    if (used * 10 >= limit * 9)
-                    {
-                        capacity["warning"] = used == limit ? "EXECUTION_KEY_CAPACITY" : "EXECUTION_KEY_CAPACITY_LOW";
-                        capacity["hint"] = limit < ExpandedKeyLimit
-                            ? "Ask the project operator to review Funplay > MCP Settings > Execution Keys. Expansion retains all protected keys."
-                            : "Maximum expansion reached. Preserve history and ask the operator to review. Never automatically forget or bypass keys.";
-                    }
-                    return capacity;
+                    int used = ExecutionKeyWindow.Used(journal);
+                    return new JObject {
+                        ["mode"] = "rolling", ["used"] = used, ["limit"] = journal.KeyLimit,
+                        ["hint"] = "Full windows roll automatically. No cleanup or expansion is needed.",
+                        ["rolled"] = journal.key_window?.rolled ?? 0,
+                        ["archived"] = journal.key_window?.ArchivedCount ?? 0,
+                        ["request_key_prefix"] = RequestKeyPrefix,
+                        ["journal_available"] = Error == null
+                    };
                 }
             }
         }
 
-        // Invoked only by the local settings UI. The expected limit is the one the
-        // operator saw before confirming; stale confirmations cannot expand again.
-        internal string ExpandKeyLimit(int expectedLimit, bool confirmed)
-        {
-            lock (gate)
-            {
-                if (!confirmed) return "CONFIRM_KEY_EXPANSION_REQUIRED";
-                if (Error != null) return "EXECUTION_JOURNAL_UNAVAILABLE";
-                if (expectedLimit != journal.KeyLimit || expectedLimit != DefaultKeyLimit) return "INVALID_KEY_EXPANSION";
-                if (journal.jobs.Any(x => !x.Terminal)) return "EXECUTION_STILL_RUNNING";
-                var candidate = new ExecutionJournal { jobs = journal.jobs, keys = journal.keys, key_limit = ExpandedKeyLimit };
-                try
-                {
-                    Persist(candidate, persistedHash, legacyText, ref attemptedHash, ref legacyBackup);
-                    ExecutionAtomicFile.Check(journalPath, attemptedHash);
-                    candidate.last_writer = writer;
-                    journal = candidate; persistedHash = attemptedHash; attemptedHash = null; legacyText = null;
-                    return null;
-                }
-                catch (Exception ex)
-                {
-                    RecordFailure("expand_key_limit", ex);
-                    return "EXECUTION_JOURNAL_UNAVAILABLE";
-                }
-            }
-        }
         internal string Owner(string id, string key = null)
         {
             lock (gate) return Find(id, key)?.source_tool ?? (key != null ? FindKey(key) :
-                journal.keys.FirstOrDefault(x => x.job_id == id))?.source_tool;
+                ExecutionKeyWindow.Protected(journal).FirstOrDefault(x => x.job_id == id))?.source_tool;
         }
 
         internal object Admit(string requestHash, string key, string sourceTool, int timeout, ProjectExecutionContext context,
@@ -262,21 +273,21 @@ namespace Funplay.Editor.State
                 if (timeout < 5 || timeout > 900) return Response.Error("INVALID_EXECUTION_TIMEOUT");
                 if (key != null && (string.IsNullOrWhiteSpace(key) || key.Length > 128)) return Response.Error("INVALID_EXECUTION_REQUEST_KEY");
                 string keyHash = key == null ? null : Hash(key);
-                var previous = keyHash == null ? null : journal.keys.FirstOrDefault(x => x.key_hash == keyHash);
+                var previous = keyHash == null ? null : ExecutionKeyWindow.Find(journal, keyHash);
                 if (previous != null)
                 {
                     if (previous.source_tool != sourceTool || previous.request_hash != requestHash)
                         return Response.Error("EXECUTION_REQUEST_KEY_CONFLICT", new { task_id = "execution:" + previous.job_id, executed = false });
                     existing = true; admitted = Copy(journal.jobs.FirstOrDefault(x => x.job_id == previous.job_id));
-                    if (admitted == null) return Response.Error("EXECUTION_RECEIPT_EXPIRED", new { task_id = "execution:" + previous.job_id,
-                        retry_safe = false, message = "The key remains protected; an expired key never starts another execution." });
+                    if (admitted == null) return Expired(previous);
                     return null;
                 }
+                bool scoped = ExecutionKeyWindow.Scoped(key);
+                if (scoped && !ExecutionKeyWindow.Current(journal, key)) return Expired(null);
                 if (journal.jobs.Any(x => !x.Terminal)) return Response.Error("EXECUTION_JOB_ACTIVE", new { task_id = "execution:" + ActiveId, executed = false });
-                if (key != null && journal.keys.Count >= journal.KeyLimit)
-                    return Response.Error("EXECUTION_KEY_CAPACITY", new { executed = false, limit = journal.KeyLimit, key_capacity = KeyCapacity });
                 try
                 {
+                    journal.key_window?.CheckBeforeAdmission(root);
                     Maintain();
                     while (journal.jobs.Count >= MaxRecords)
                     {
@@ -287,7 +298,8 @@ namespace Funplay.Editor.State
                         key_hash = keyHash, source_tool = sourceTool, timeout_seconds = timeout, context = context,
                         created_ms = now(), expires_ms = now() + RetentionMs };
                     journal.jobs.Add(job);
-                    if (key != null) journal.keys.Add(new ExecutionKeyRecord { key_hash = keyHash, request_hash = requestHash,
+                    if (key != null) ExecutionKeyWindow.Append(journal, new ExecutionKeyRecord {
+                        generation = scoped ? journal.key_window?.generation ?? 1 : 0, key_hash = keyHash, request_hash = requestHash,
                         job_id = job.job_id, source_tool = sourceTool, instance_id = context.instance_id });
                     Save(); admitted = Copy(job); return null;
                 }
@@ -305,12 +317,19 @@ namespace Funplay.Editor.State
             }
         }
 
+        private static JObject Expired(ExecutionKeyRecord previous) => ExecutionJson.Object(Response.Error("EXECUTION_RECEIPT_EXPIRED", new {
+            task_id = previous == null ? null : "execution:" + previous.job_id,
+            retry_safe = false, outcome_unknown = previous?.outcome_unknown == true ? true : (bool?)null,
+            message = "The receipt or key generation expired. No code was started. Verify the original effect; never retry with a new key."
+        }));
+
         internal void Update(string id, Action<ExecutionJobRecord> update)
         {
             lock (gate)
             {
                 var job = journal.jobs.Single(x => x.job_id == id);
                 update(job); job.revision++;
+                if (job.status == "outcome_unknown") ExecutionKeyWindow.PinUnknown(journal, id);
                 Save();
             }
         }
@@ -406,12 +425,18 @@ namespace Funplay.Editor.State
                 var job = journal.jobs.FirstOrDefault(x => x.job_id == id);
                 if (!confirm) return Response.Error("CONFIRM_FORGET_REQUIRED");
                 if (job != null && !job.Terminal) return Response.Error("EXECUTION_STILL_RUNNING");
-                var entries = journal.keys.Where(x => x.job_id == id).ToArray();
-                if (entries.Length == 0) return Response.Error("EXECUTION_KEY_NOT_FOUND");
-                foreach (var entry in entries) journal.keys.Remove(entry);
+                if (Error != null) return Unavailable(false);
+                var key = ExecutionKeyWindow.Protected(journal).FirstOrDefault(x => x.job_id == id);
+                if (key == null) return Response.Error("EXECUTION_KEY_NOT_FOUND");
+                bool retired = key.generation > 0 && key.generation != journal.key_window?.generation;
+                var original = journal;
+                journal = ExecutionKeyWindow.Without(original, id);
                 try { Save(); }
-                catch { journal.keys.AddRange(entries); throw; }
-                return Response.Success("Idempotency protection explicitly removed. Reusing that key can execute again.", new { idempotency_protection_removed = true, task_id = "execution:" + id });
+                catch { journal = original; throw; }
+                return Response.Success(retired
+                    ? "The binding was explicitly removed. The retired generation still cannot execute."
+                    : "Idempotency protection explicitly removed. Reusing that key can execute again.",
+                    new { idempotency_protection_removed = !retired, binding_removed = true, task_id = "execution:" + id });
             }
         }
 
@@ -424,8 +449,10 @@ namespace Funplay.Editor.State
                 if (job == null)
                 {
                     if (Error != null) return Unavailable(null, diagnostics: diagnostics);
-                    bool expired = key != null && FindKey(key) != null;
-                    return ExecutionJson.Object(Response.Error(expired ? "EXECUTION_RECEIPT_EXPIRED" : "EXECUTION_NOT_FOUND", new { retry_safe = false }));
+                    var binding = key != null ? FindKey(key) : ExecutionKeyWindow.Protected(journal).FirstOrDefault(k => k.job_id == id);
+                    if (binding != null || ExecutionKeyWindow.Scoped(key) && !ExecutionKeyWindow.Current(journal, key))
+                        return Expired(binding);
+                    return ExecutionJson.Object(Response.Error("EXECUTION_NOT_FOUND", new { retry_safe = false }));
                 }
                 if (format != "summary" && format != "items" && format != "text") return ExecutionJson.Object(Response.Error("INVALID_RESULT_FORMAT"));
                 if (offset < 0 || limit < 1 || limit > (format == "text" ? 16384 : 500)) return ExecutionJson.Object(Response.Error("INVALID_PAGE"));
@@ -441,8 +468,9 @@ namespace Funplay.Editor.State
                     ["storage"] = "project_library", ["integrity_status"] = retained && !intactSize ? "missing_or_changed" : available ? "hash_not_checked_this_read" : "unavailable",
                     ["raw_result_recoverable"] = job.serialization_status != "failed" && available };
                 data["journal_available"] = Error == null;
-                if (diagnostics || journal.keys.Count * 10 >= journal.KeyLimit * 9) data["key_capacity"] = KeyCapacity;
-                data["journal_format"] = legacyText == null ? "plain_v1" : "legacy_list_wrappers_v1";
+                if (diagnostics) data["key_capacity"] = KeyCapacity;
+                data["request_key_prefix"] = RequestKeyPrefix;
+                data["journal_format"] = journal.key_window != null ? "rolling_v2" : legacyText == null ? "plain_v1" : "legacy_list_wrappers_v1";
                 if (LegacyBackup != null) data["legacy_journal_backup"] = LegacyBackup;
                 if (Error != null) data["journal_diagnostic"] = Diagnostic(diagnostics);
                 if (diagnostics && journal.last_writer != null) data["journal_last_writer"] = ExecutionJson.Object(journal.last_writer);
@@ -564,18 +592,48 @@ namespace Funplay.Editor.State
             try
             {
                 Persist(journal, persistedHash, legacyText, ref attemptedHash, ref legacyBackup);
+                CommitBlocks(journal, attemptedHash);
                 journal.last_writer = writer;
                 persistedHash = attemptedHash; attemptedHash = null; legacyText = null;
             }
             catch (Exception ex) { RecordFailure("save_journal", ex); throw; }
         }
 
+        private static HashSet<string> BlockDigests(ExecutionJournal value) =>
+            new HashSet<string>(value.key_window?.blocks.Select(b => b.sha256) ?? Enumerable.Empty<string>());
+
+        private void CommitBlocks(ExecutionJournal value, string hash)
+        {
+            if (value.key_window == null && committedBlocks.Count == 0) return;
+            var next = BlockDigests(value);
+            if (!committedBlocks.IsSubsetOf(next))
+            {
+                // Never remove a page on a failed commit, a concurrent change or
+                // a hash mismatch. Only reclaim pages owned by the prior snapshot.
+                ExecutionAtomicFile.Check(journalPath, hash);
+                foreach (var digest in committedBlocks.Except(next))
+                {
+                    var path = ExecutionKeyWindow.BlockPath(root, digest);
+                    try
+                    {
+                        ExecutionAtomicFile.Check(path, digest);
+                        File.Delete(path);
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException)
+                    { /* Orphaned pages are safer than deleting unverified bytes. */ }
+                }
+            }
+            committedBlocks = next;
+        }
+
         private void Persist(ExecutionJournal value, string expectedHash, string legacy, ref string writtenHash, ref string backupName)
         {
             ExecutionAtomicFile.Check(journalPath, expectedHash);
+            value.key_window?.Stage(root, value, Error != null);
             // The stamp describes this snapshot's writer. Keep the in-memory confirmed
             // writer unchanged until the new bytes have been verified on disk.
-            var text = ExecutionJson.Serialize(new ExecutionJournal { jobs = value.jobs, keys = value.keys, key_limit = value.key_limit, last_writer = writer });
+            var text = ExecutionJson.Serialize(new ExecutionJournal { schema_version = value.schema_version, jobs = value.jobs,
+                keys = value.keys, key_window = value.key_window, key_limit = value.key_limit, last_writer = writer });
             if (Encoding.UTF8.GetByteCount(text) > ExecutionAtomicFile.MaxJournalBytes)
                 throw ExecutionAtomicFile.InvalidData("FILE_SIZE_LIMIT", "Execution journal exceeds the storage limit.");
             if (legacy != null)
@@ -642,16 +700,17 @@ namespace Funplay.Editor.State
 
         private ExecutionJournal ReconcileJournal(ExecutionJournal disk, out int pruned)
         {
-            var keys = disk.keys.ToDictionary(x => x.key_hash);
-            foreach (var local in journal.keys)
+            var keys = ExecutionKeyWindow.Protected(disk).ToDictionary(x => x.key_hash);
+            foreach (var local in ExecutionKeyWindow.Protected(journal))
             {
-                if (!keys.TryGetValue(local.key_hash, out var saved)) keys.Add(local.key_hash, local);
+                if (!keys.TryGetValue(local.key_hash, out var saved)) keys.Add(local.key_hash, ExecutionJson.Copy(local));
                 else if (saved.job_id != local.job_id || saved.request_hash != local.request_hash ||
-                    saved.source_tool != local.source_tool || saved.instance_id != local.instance_id)
+                    saved.source_tool != local.source_tool || saved.instance_id != local.instance_id || saved.generation != local.generation)
                     throw ExecutionAtomicFile.InvalidData("KEY_BINDING_CONFLICT", "Execution key histories disagree.");
+                else saved.outcome_unknown |= local.outcome_unknown;
             }
-            if (keys.Count > Math.Max(journal.KeyLimit, disk.KeyLimit))
-                throw ExecutionAtomicFile.InvalidData("PROTECTED_KEY_CAPACITY", "Merged history cannot fit without dropping protected keys.");
+            if (keys.Values.Select(k => k.job_id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != keys.Count)
+                throw ExecutionAtomicFile.InvalidData("KEY_BINDING_CONFLICT", "One execution has conflicting key bindings.");
 
             var jobs = disk.jobs.ToDictionary(x => x.job_id, StringComparer.OrdinalIgnoreCase);
             foreach (var local in journal.jobs)
@@ -663,6 +722,9 @@ namespace Funplay.Editor.State
             var merged = new ExecutionJournal { keys = keys.Values.ToList(), jobs = jobs.Values.ToList(),
                 key_limit = journal.key_limit ?? disk.key_limit };
             MarkAbandonedJobs(merged); // Local jobs are all terminal; only disk records can change here.
+            var retired = new HashSet<string>(ExecutionKeyWindow.Retired(journal)
+                .Concat(ExecutionKeyWindow.Retired(disk)).Select(k => k.key_hash));
+            ExecutionKeyWindow.Merge(merged, journal, disk, retired);
             pruned = Math.Max(0, merged.jobs.Count - MaxRecords);
             if (pruned != 0)
             {
@@ -743,12 +805,13 @@ namespace Funplay.Editor.State
                     string writtenHash = null, backup = LegacyBackup;
                     Persist(candidate, actual, candidateLegacy, ref writtenHash, ref backup);
                     ExecutionAtomicFile.Check(journalPath, writtenHash);
+                    CommitBlocks(candidate, writtenHash);
                     candidate.last_writer = writer;
                     journal = candidate; persistedHash = writtenHash; journalLoaded = true;
                     attemptedHash = null; legacyText = null; failedLoadHash = null; legacyBackup = backup;
                     Error = null; JournalDiagnostic = null;
                     return Response.Success("Execution journal verified and persisted. History/keys were retained; no commands were replayed.",
-                        new { journal_available = true, records = journal.jobs.Count, protected_keys = journal.keys.Count,
+                        new { journal_available = true, records = journal.jobs.Count, protected_keys = ExecutionKeyWindow.Protected(journal).Count(),
                             commands_replayed = 0, adopted_external_journal = adopted, evicted_receipts = pruned, legacy_journal_backup = LegacyBackup });
                 }
                 catch (Exception ex) { RecordFailure("recover_journal", ex); return Unavailable(null); }

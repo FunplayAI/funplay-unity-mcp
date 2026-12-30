@@ -430,7 +430,7 @@ namespace Funplay.Editor.Tests
         }
 
         [Test]
-        public void RecoveryRefusesToDiscardKeysToFitTheCombinedHistory()
+        public void RecoveryRollsTheCombinedHistoryWithoutDiscardingOldKeys()
         {
             var store = new ExecutionJobStore(root);
             var shared = Complete(store);
@@ -442,11 +442,16 @@ namespace Funplay.Editor.Tests
             string original = ExecutionJson.Serialize(disk);
             File.WriteAllText(JournalPath, original); LoseBaseline(store, shared);
 
-            var refused = Recover(store);
-            Assert.IsFalse((bool)refused["success"]);
-            Assert.AreEqual("PROTECTED_KEY_CAPACITY", IntegrityReason(refused));
-            Assert.AreEqual(original, File.ReadAllText(JournalPath));
-            Assert.AreEqual(shared.job_id, store.Find(null, "write-once").job_id);
+            var recovered = Recover(store);
+            Assert.IsTrue((bool)recovered["success"], recovered.ToString());
+            Assert.AreEqual(4097, (int)recovered["data"]["protected_keys"]);
+            Assert.AreEqual(0, (int)recovered["data"]["commands_replayed"]);
+            var restarted = new ExecutionJobStore(root);
+            Assert.IsNull(restarted.Error);
+            Assert.AreEqual(shared.job_id, restarted.Find(null, "write-once").job_id);
+            Assert.AreEqual(4096, (int)restarted.KeyCapacity["used"]);
+            Assert.AreEqual(1, (int)restarted.KeyCapacity["archived"]);
+            Assert.AreEqual("EXECUTION_RECEIPT_EXPIRED", (string)restarted.Read(null, "external 0")["code"]);
         }
 
         [Test]
